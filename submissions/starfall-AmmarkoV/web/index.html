@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Starfall</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#050816;color:#dfe6ff;font:14px system-ui,-apple-system,sans-serif}
+  canvas{display:block;touch-action:none}
+  #hud{position:fixed;left:14px;top:12px;pointer-events:none;text-shadow:0 1px 3px #000}
+  #hud .big{font-size:22px;color:#ffe9a8;font-weight:600}
+  #hud .dim{color:#8f9ac8}
+  #board{position:fixed;right:14px;top:12px;min-width:190px;background:#0a1030cc;border:1px solid #2a3570;border-radius:8px;padding:8px 10px;pointer-events:none}
+  #board h3,#feed h3{margin:0 0 4px;font-size:12px;color:#8f9ac8;letter-spacing:.08em;text-transform:uppercase}
+  #rows>div{display:flex;justify-content:space-between;gap:12px}
+  #feed{position:fixed;left:14px;bottom:14px;max-width:360px;pointer-events:none}
+  #feed div{background:#0a1030bb;border-left:3px solid #ffd36b;margin-top:4px;padding:3px 8px;border-radius:3px;animation:fade 9s forwards}
+  @keyframes fade{0%,80%{opacity:1}100%{opacity:0}}
+  #chat{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);width:min(420px,80vw);display:none}
+  #chat input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #3a4a90;background:#0a1030;color:#fff;font:inherit}
+  #join{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(#101a45,#050816)}
+  #join form{text-align:center}
+  #join h1{font-size:44px;margin:0;color:#ffe9a8;font-weight:300;letter-spacing:.12em}
+  #join p{color:#8f9ac8;max-width:440px;line-height:1.5}
+  #join input,#join button{font:inherit;padding:9px 14px;border-radius:6px;border:1px solid #3a4a90;background:#0a1030;color:#fff}
+  #join button{background:#ffd36b;color:#1a1300;border:0;font-weight:600;cursor:pointer}
+  #help{position:fixed;right:14px;bottom:14px;color:#6f7ab0;font-size:12px;text-align:right;pointer-events:none}
+  #find{position:fixed;left:50%;top:22%;transform:translateX(-50%);font-size:26px;color:#ffe9a8;text-shadow:0 0 12px #ffcf5a;pointer-events:none;opacity:0;transition:opacity .4s}
+  #stick{position:fixed;left:24px;bottom:24px;width:120px;height:120px;border-radius:50%;border:2px solid #ffffff30;display:none}
+  #forage{position:fixed;right:24px;bottom:40px;width:84px;height:84px;border-radius:50%;background:#ffd36b33;border:2px solid #ffd36b88;color:#ffe9a8;font-size:28px;display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><div class="big" id="bal">0 stardust</div><div class="dim" id="sub">connecting…</div></div>
+<div id="board"><h3>Brightest collections</h3><div id="rows"></div></div>
+<div id="feed"></div>
+<div id="find"></div>
+<div id="chat"><input id="chatin" maxlength="120" placeholder="say something to everyone nearby…"></div>
+<div id="help">WASD / arrows to wander · Space to forage · Enter to talk · 1–6 to emote · wheel to zoom</div>
+<div id="stick"></div><button id="forage">✦</button>
+<div id="join"><form id="jf">
+  <h1>✦ STARFALL ✦</h1>
+  <p>A meadow at night, shared by everyone. Wander with your lantern and forage the grass for pebbles, fireflies,
+     moonpetals, starshards — and if you are very lucky, a comet pearl or a fallen star.<br>Every minute the sky
+     opens somewhere new. Follow the starfall.</p>
+  <input id="name" maxlength="16" placeholder="your name" autocomplete="off"> <button>Wander in</button>
+</form></div>
+<script>
+"use strict";
+// ---------------------------------------------------------------- protocol ( docs/CORE.md , Starfall's extensions )
+const C_HELLO=0x01,C_MOVE=0x02,C_USE=0x03,C_CHAT=0xA8,C_EMOTE=0xA9;
+const S_WELCOME=0x81,S_STATE=0x82,S_LEAVE=0x83,S_INFO=0x84,S_RESULT=0x85,S_HOTSPOT=0x86,S_TICK_END=0x87,S_REJECT=0x88,
+      S_CHAT=0xA3,S_FEED=0xA4,S_BOARD=0xA5;
+const FINDS=[["a pebble","#b9b2a6"],["a firefly","#d9ff7a"],["a moonpetal","#c9d6ff"],["a starshard","#9fe8ff"],
+             ["a COMET PEARL","#ffb3f0"],["a FALLEN STAR","#ffe36b"]];
+const EMOTES=["","♥","!","?","♪","☺","✿","✦"];
+const LANTERNS=["#ffcf5a","#ff8f6b","#7affc8","#79c3ff","#d59bff","#ff7ac0","#fff1a8","#9dff7a"];
+const WORLD=10000;
+const td=new TextDecoder(),te=new TextEncoder();
+
+function frame(op,body){ // body: array of [type,value]
+  let n=3;const parts=[];
+  for(const [t,v] of body){ if(t==="str"){const b=te.encode(v).slice(0,255);parts.push([t,b]);n+=1+b.length;}
+    else{parts.push([t,v]);n+={u8:1,u32:4,f32:4}[t];} }
+  const buf=new ArrayBuffer(n),dv=new DataView(buf);let p=0;
+  dv.setUint16(p,n-2,true);p+=2;dv.setUint8(p++,op);
+  for(const [t,v] of parts){
+    if(t==="u8")dv.setUint8(p++,v);else if(t==="u32"){dv.setUint32(p,v>>>0,true);p+=4;}
+    else if(t==="f32"){dv.setFloat32(p,v,true);p+=4;}else{dv.setUint8(p++,v.length);new Uint8Array(buf,p,v.length).set(v);p+=v.length;}
+  }
+  return new Uint8Array(buf);
+}
+
+// ---------------------------------------------------------------- state
+let ws=null,myId=0,me={x:5000,y:5000,tx:5000,ty:5000,flags:0},balance=0n,tick=0;
+const others=new Map(); // id -> {x,y,tx,ty,flags,name,bubble,bubbleUntil,seen}
+const names=new Map();
+let hot={x:5000,y:5000,r:200,since:0};
+let moveSeq=1,useSeq=1,lastDir=[0,0],lastUseAt=0,zoom=1.6;
+let lastStateAt=performance.now();
+
+function connect(name){
+  ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");
+  ws.binaryType="arraybuffer";
+  let pending=new Uint8Array(0);
+  ws.onopen=()=>{ ws.send(frame(C_HELLO,[["str",name]])); document.getElementById("sub").textContent="the meadow is listening"; };
+  ws.onclose=()=>{ document.getElementById("sub").textContent="disconnected — reload to wander back in"; };
+  ws.onmessage=ev=>{
+    const chunk=new Uint8Array(ev.data);
+    const all=new Uint8Array(pending.length+chunk.length);all.set(pending);all.set(chunk,pending.length);
+    const dv=new DataView(all.buffer);let p=0;
+    while(p+2<=all.length){
+      const len=dv.getUint16(p,true);if(p+2+len>all.length)break;
+      onFrame(all[p+2],dv,p+3,len-1);p+=2+len;
+    }
+    pending=all.slice(p);
+  };
+}
+function rstr(dv,p){const n=dv.getUint8(p);return [td.decode(new Uint8Array(dv.buffer,p+1,n)),p+1+n];}
+
+function onFrame(op,dv,p,n){
+  switch(op){
+    case S_WELCOME:{myId=dv.getUint32(p,true);me.x=me.tx=dv.getFloat32(p+8,true);me.y=me.ty=dv.getFloat32(p+12,true);
+      const [nm]=rstr(dv,p+16);names.set(myId,nm);document.getElementById("sub").textContent=nm+" · follow the starfall";break;}
+    case S_INFO:{const id=dv.getUint32(p,true);const [nm]=rstr(dv,p+4);names.set(id,nm);break;}
+    case S_STATE:{const cnt=dv.getUint16(p+4,true);let q=p+6;const now=performance.now();
+      for(let i=0;i<cnt;i++,q+=13){const id=dv.getUint32(q,true),x=dv.getFloat32(q+4,true),y=dv.getFloat32(q+8,true),f=dv.getUint8(q+12);
+        let o=others.get(id);if(!o){o={x,y,tx:x,ty:y,flags:f,bubble:"",bubbleUntil:0};others.set(id,o);}
+        o.tx=x;o.ty=y;o.flags=f;o.seen=now;}
+      lastStateAt=now;break;}
+    case S_LEAVE:{const cnt=dv.getUint16(p+4,true);for(let i=0;i<cnt;i++)others.delete(dv.getUint32(p+6+i*4,true));break;}
+    case S_RESULT:{const out=dv.getUint16(p+4,true);balance=dv.getBigUint64(p+6,true);showFind(out);break;}
+    case S_HOTSPOT:{hot={x:dv.getFloat32(p+4,true),y:dv.getFloat32(p+8,true),r:dv.getFloat32(p+12,true),since:performance.now()};break;}
+    case S_TICK_END:{tick=dv.getUint32(p,true);me.tx=dv.getFloat32(p+8,true);me.ty=dv.getFloat32(p+12,true);me.flags=dv.getUint8(p+16);break;}
+    case S_REJECT:break;
+    case S_CHAT:{const id=dv.getUint32(p,true);const [t]=rstr(dv,p+4);
+      const o=id===myId?me:others.get(id);if(o){o.bubble=t;o.bubbleUntil=performance.now()+6000;}break;}
+    case S_FEED:{const type=dv.getUint8(p);const id=dv.getUint32(p+1,true);const [nm,q]=rstr(dv,p+5);
+      if(type===1)feed("✦ "+nm+" found a FALLEN STAR!");else if(type===3)feed("☄ The sky opens somewhere new — the starfall has moved!");break;}
+    case S_BOARD:{const cnt=dv.getUint8(p);let q=p+1,html="";
+      for(let i=0;i<cnt;i++){const id=dv.getUint32(q,true),b=dv.getBigUint64(q+4,true);const [nm,q2]=rstr(dv,q+12);q=q2;
+        html+=`<div><span>${i+1}. ${esc(nm)}${id===myId?" ★":""}</span><span>${b}</span></div>`;}
+      document.getElementById("rows").innerHTML=html||'<div class="dim">nobody has found anything yet</div>';break;}
+  }
+}
+function esc(s){return s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function feed(t){const d=document.createElement("div");d.textContent=t;const f=document.getElementById("feed");f.appendChild(d);
+  while(f.children.length>5)f.removeChild(f.firstChild);setTimeout(()=>d.remove(),9000);}
+let findTimer=0;
+function showFind(o){const el=document.getElementById("find");el.textContent="you found "+FINDS[o][0]+"!";el.style.color=FINDS[o][1];
+  el.style.opacity=1;clearTimeout(findTimer);findTimer=setTimeout(()=>el.style.opacity=0,o>=4?3500:1300);
+  for(let i=0;i<(o>=4?60:8+o*4);i++)sparks.push({x:me.x,y:me.y,vx:(Math.random()-.5)*(2+o),vy:(Math.random()-.5)*(2+o)-1,life:1,c:FINDS[o][1]});
+  document.getElementById("bal").textContent=balance+" stardust";}
+
+// ---------------------------------------------------------------- input
+const keys=new Set();
+function send(f){if(ws&&ws.readyState===1)ws.send(f);}
+function updateDir(){
+  let dx=0,dy=0;
+  if(keys.has("a")||keys.has("arrowleft"))dx-=1;if(keys.has("d")||keys.has("arrowright"))dx+=1;
+  if(keys.has("w")||keys.has("arrowup"))dy-=1;if(keys.has("s")||keys.has("arrowdown"))dy+=1;
+  if(stickDir){dx=stickDir[0];dy=stickDir[1];}
+  if(dx!==lastDir[0]||dy!==lastDir[1]){lastDir=[dx,dy];send(frame(C_MOVE,[["u32",moveSeq++],["f32",dx],["f32",dy]]));}
+}
+function forage(){const now=performance.now();if(now-lastUseAt<1000)return;lastUseAt=now;send(frame(C_USE,[["u32",useSeq++]]));}
+const chatBox=document.getElementById("chat"),chatIn=document.getElementById("chatin");
+addEventListener("keydown",e=>{
+  if(document.getElementById("join").style.display!=="none")return;
+  if(chatBox.style.display==="block"){
+    if(e.key==="Enter"){const t=chatIn.value.trim();if(t)send(frame(C_CHAT,[["str",t]]));chatIn.value="";chatBox.style.display="none";chatIn.blur();}
+    else if(e.key==="Escape"){chatBox.style.display="none";chatIn.blur();}
+    return;}
+  const k=e.key.toLowerCase();
+  if(k==="enter"){chatBox.style.display="block";chatIn.focus();keys.clear();updateDir();e.preventDefault();return;}
+  if(k===" "||k==="f"){forage();e.preventDefault();return;}
+  if(k>="1"&&k<="6"){send(frame(C_EMOTE,[["u8",+k]]));return;}
+  keys.add(k);updateDir();});
+addEventListener("keyup",e=>{keys.delete(e.key.toLowerCase());updateDir();});
+addEventListener("blur",()=>{keys.clear();updateDir();});
+addEventListener("wheel",e=>{zoom=Math.min(4,Math.max(0.6,zoom*(e.deltaY>0?0.9:1.1)));},{passive:true});
+// touch: a thumb stick and a forage button
+let stickDir=null;const stick=document.getElementById("stick"),fbtn=document.getElementById("forage");
+if("ontouchstart" in window){stick.style.display="block";fbtn.style.display="block";}
+stick.addEventListener("touchmove",e=>{const r=stick.getBoundingClientRect(),t=e.touches[0];
+  const dx=t.clientX-(r.left+r.width/2),dy=t.clientY-(r.top+r.height/2),l=Math.hypot(dx,dy);
+  stickDir=l<10?[0,0]:[+(dx/l).toFixed(2),+(dy/l).toFixed(2)];updateDir();e.preventDefault();},{passive:false});
+stick.addEventListener("touchend",()=>{stickDir=[0,0];updateDir();stickDir=null;});
+fbtn.addEventListener("touchstart",e=>{forage();e.preventDefault();},{passive:false});
+
+document.getElementById("jf").addEventListener("submit",e=>{e.preventDefault();
+  const n=document.getElementById("name").value.trim()||"wanderer";
+  document.getElementById("join").style.display="none";connect(n);});
+document.getElementById("name").focus();
+// ?name=Someone wanders straight in ( and ?zoom=2 starts closer )
+{const q=new URLSearchParams(location.search);if(q.get("zoom"))zoom=+q.get("zoom")||zoom;
+ if(q.get("name")){document.getElementById("join").style.display="none";connect(q.get("name"));}}
+
+// ---------------------------------------------------------------- drawing
+const cv=document.getElementById("c"),g=cv.getContext("2d");
+let W=0,H=0,dpr=1;
+function resize(){dpr=Math.min(2,devicePixelRatio||1);W=innerWidth;H=innerHeight;cv.width=W*dpr;cv.height=H*dpr;cv.style.width=W+"px";cv.style.height=H+"px";}
+addEventListener("resize",resize);resize();
+function hash(x,y){let h=(x*374761393+y*668265263)|0;h=(h^(h>>>13))*1274126177|0;return((h^(h>>>16))>>>0)/4294967296;}
+const sparks=[],falling=[];
+// glide towards where the server says someone is ; jump there if they are far off ( a respawn , a long gap )
+function ease(o){const dx=o.tx-o.x,dy=o.ty-o.y;if(dx*dx+dy*dy>2500){o.x=o.tx;o.y=o.ty;}else{o.x+=dx*0.35;o.y+=dy*0.35;}}
+
+function draw(now){
+  // smooth everyone towards where the server says they are
+  for(const [id,o] of others){ease(o);if(now-o.seen>3000)others.delete(id);}
+  ease(me);
+
+  const s=zoom*dpr,cx=me.x,cy=me.y;
+  g.setTransform(1,0,0,1,0,0);
+  const grd=g.createLinearGradient(0,0,0,H*dpr);grd.addColorStop(0,"#0a1235");grd.addColorStop(1,"#071225");
+  g.fillStyle=grd;g.fillRect(0,0,W*dpr,H*dpr);
+  g.setTransform(s,0,0,s,W*dpr/2-cx*s,H*dpr/2-cy*s);
+
+  // the meadow: grass tufts and flowers on a fixed 40-unit lattice, so everyone sees the same field
+  const vw=W/zoom/2+40,vh=H/zoom/2+40,x0=Math.max(0,Math.floor((cx-vw)/40)),x1=Math.min(250,Math.ceil((cx+vw)/40)),
+        y0=Math.max(0,Math.floor((cy-vh)/40)),y1=Math.min(250,Math.ceil((cy+vh)/40));
+  for(let gy=y0;gy<y1;gy++)for(let gx=x0;gx<x1;gx++){
+    const h=hash(gx,gy),px=gx*40+h*30,py=gy*40+hash(gy,gx)*30;
+    if(h<0.55){g.strokeStyle=`hsl(${130+h*40},35%,${18+h*10}%)`;g.lineWidth=1.2;g.beginPath();
+      g.moveTo(px,py);g.lineTo(px-3,py-7);g.moveTo(px,py);g.lineTo(px+1,py-9);g.moveTo(px,py);g.lineTo(px+4,py-6);g.stroke();}
+    else if(h<0.62){g.fillStyle=["#c9d6ff","#ffd6f0","#fff1a8"][Math.floor(h*300)%3];g.beginPath();g.arc(px,py,1.8,0,7);g.fill();}
+  }
+  // the edge of the world
+  g.strokeStyle="#2a3570";g.lineWidth=4;g.strokeRect(0,0,WORLD,WORLD);
+
+  // the starfall: a glow, and stars dropping into it
+  const pulse=0.5+0.5*Math.sin(now/400);
+  const hg=g.createRadialGradient(hot.x,hot.y,10,hot.x,hot.y,hot.r);
+  hg.addColorStop(0,`rgba(255,220,120,${0.22+0.08*pulse})`);hg.addColorStop(1,"rgba(255,220,120,0)");
+  g.fillStyle=hg;g.beginPath();g.arc(hot.x,hot.y,hot.r,0,7);g.fill();
+  g.strokeStyle=`rgba(255,233,168,${0.25+0.2*pulse})`;g.lineWidth=1.5;g.setLineDash([6,8]);g.beginPath();g.arc(hot.x,hot.y,hot.r,0,7);g.stroke();g.setLineDash([]);
+  if(Math.hypot(hot.x-cx,hot.y-cy)<hot.r+vw&&Math.random()<0.6){const a=Math.random()*6.28,r=Math.random()*hot.r;
+    falling.push({x:hot.x+Math.cos(a)*r+60,y:hot.y+Math.sin(a)*r-160,life:1});}
+  for(let i=falling.length-1;i>=0;i--){const f=falling[i];f.x-=3;f.y+=8;f.life-=0.05;
+    if(f.life<=0){falling.splice(i,1);continue;}
+    g.strokeStyle=`rgba(255,240,190,${f.life})`;g.lineWidth=1.6;g.beginPath();g.moveTo(f.x,f.y);g.lineTo(f.x+9,f.y-24);g.stroke();}
+
+  // wanderers
+  g.textAlign="center";
+  for(const [id,o] of others)drawWanderer(o,names.get(id)||"",now,false);
+  if(myId)drawWanderer(me,names.get(myId)||"",now,true);
+
+  for(let i=sparks.length-1;i>=0;i--){const p=sparks[i];p.x+=p.vx;p.y+=p.vy;p.vy+=0.05;p.life-=0.02;
+    if(p.life<=0){sparks.splice(i,1);continue;}g.fillStyle=p.c;g.globalAlpha=p.life;g.beginPath();g.arc(p.x,p.y,1.5,0,7);g.fill();g.globalAlpha=1;}
+
+  drawMinimap(now);
+  requestAnimationFrame(draw);
+}
+function drawWanderer(o,name,now,mine){
+  const c=LANTERNS[o.flags&7],foraging=o.flags&8,emote=(o.flags>>4)&7;
+  const lg=g.createRadialGradient(o.x,o.y,1,o.x,o.y,mine?38:28);lg.addColorStop(0,c+"55");lg.addColorStop(1,c+"00");
+  g.fillStyle=lg;g.beginPath();g.arc(o.x,o.y,mine?38:28,0,7);g.fill();
+  g.fillStyle="#1b2142";g.beginPath();g.arc(o.x,o.y+2,5,0,7);g.fill();                   // the wanderer
+  const bob=foraging?Math.sin(now/60)*3:0;
+  g.fillStyle=c;g.beginPath();g.arc(o.x+6,o.y-3+bob,2.6,0,7);g.fill();                    // their lantern
+  if(mine){g.strokeStyle="#ffffffaa";g.lineWidth=1;g.beginPath();g.arc(o.x,o.y+2,7.5,0,7);g.stroke();}
+  if(foraging){g.strokeStyle=c;g.lineWidth=1;for(let i=0;i<3;i++){const a=now/150+i*2.1;g.beginPath();g.arc(o.x,o.y+6,9+i*2,a,a+0.8);g.stroke();}}
+  g.font="5px system-ui";g.fillStyle=mine?"#ffe9a8":"#c8d0f0";g.fillText(name,o.x,o.y+15);
+  if(emote){g.font=emote===7?"11px system-ui":"9px system-ui";g.fillStyle=emote===7?"#ffe36b":"#fff";g.fillText(EMOTES[emote],o.x,o.y-12+Math.sin(now/200)*1.5);}
+  if(o.bubble&&now<o.bubbleUntil){g.font="5px system-ui";const w=g.measureText(o.bubble).width+8,by=o.y-(emote?30:20);
+    g.fillStyle="#ffffffe6";g.beginPath();g.roundRect(o.x-w/2,by-8,w,11,3);g.fill();g.fillStyle="#141a3a";g.fillText(o.bubble,o.x,by);}
+}
+function drawMinimap(now){
+  g.setTransform(dpr,0,0,dpr,0,0);
+  const m=150,x=W-m-14,y=H-m-46;
+  g.fillStyle="#0a1030cc";g.strokeStyle="#2a3570";g.lineWidth=1;g.fillRect(x,y,m,m);g.strokeRect(x,y,m,m);
+  const sc=m/WORLD;
+  g.fillStyle="#ffd36b";g.globalAlpha=0.35+0.25*Math.sin(now/300);g.beginPath();g.arc(x+hot.x*sc,y+hot.y*sc,Math.max(4,hot.r*sc),0,7);g.fill();g.globalAlpha=1;
+  g.fillStyle="#fff";g.beginPath();g.arc(x+me.x*sc,y+me.y*sc,2.5,0,7);g.fill();
+  // an arrow at the edge of the screen pointing at the starfall when it is out of sight
+  const dx=hot.x-me.x,dy=hot.y-me.y,d=Math.hypot(dx,dy);
+  if(d>Math.min(W,H)/zoom/2){const a=Math.atan2(dy,dx),r=Math.min(W,H)/2-40,ax=W/2+Math.cos(a)*r,ay=H/2+Math.sin(a)*r;
+    g.save();g.translate(ax,ay);g.rotate(a);g.fillStyle="#ffd36bcc";g.beginPath();g.moveTo(12,0);g.lineTo(-6,-7);g.lineTo(-6,7);g.fill();g.restore();
+    g.font="12px system-ui";g.fillStyle="#ffe9a8";g.textAlign="center";g.fillText(Math.round(d)+"u",ax,ay+22);}
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

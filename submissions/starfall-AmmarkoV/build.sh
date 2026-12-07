@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Runs as a normal user from inside this folder. Fetches the pinned AmmarServer commit , builds its library ,
+# and links ./build/starfall against it.
+set -euo pipefail
+cd "$(dirname "$0")"
+HERE="$(pwd)"
+BUILD="$HERE/build"
+mkdir -p "$BUILD"
+
+# AmmarServer , the HTTP server behind the observatory ( src/http.c ) , pinned by commit. It needs API mode
+# ( AmmServer_StartAPI and the AmmServer_APIResponseWrite* writers ).
+AMMARSERVER_REPO="https://github.com/AmmarkoV/AmmarServer.git"
+AMMARSERVER_COMMIT="912bc5982a5835a4c04124b2743eb98856aaf0bc"
+AMMARSERVER="$BUILD/AmmarServer"
+
+if [ -n "${AMMARSERVER_SRC:-}" ]; then
+  # Develop against a local checkout ; CI and the scoring box never set this and build the pinned commit.
+  echo "== AmmarServer from \$AMMARSERVER_SRC=$AMMARSERVER_SRC"
+  rm -rf "$AMMARSERVER"
+  mkdir -p "$AMMARSERVER"
+  cp -a "$AMMARSERVER_SRC/CMakeLists.txt" "$AMMARSERVER_SRC/src" "$AMMARSERVER/"
+  [ -d "$AMMARSERVER_SRC/cmake" ] && cp -a "$AMMARSERVER_SRC/cmake" "$AMMARSERVER/"
+  # a development tree has old objects and libraries lying around : none of them go near this binary
+  find "$AMMARSERVER/src" -type f \( -name '*.a' -o -name '*.so' -o -name '*.o' \) -delete
+else
+  echo "== AmmarServer @ $AMMARSERVER_COMMIT"
+  if [ ! -d "$AMMARSERVER/.git" ]; then
+    rm -rf "$AMMARSERVER"
+    git init -q "$AMMARSERVER"
+    git -C "$AMMARSERVER" remote add origin "$AMMARSERVER_REPO"
+  fi
+  git -C "$AMMARSERVER" fetch -q --depth 1 origin "$AMMARSERVER_COMMIT"
+  git -C "$AMMARSERVER" -c advice.detachedHead=false checkout -q FETCH_HEAD
+fi
+
+# -O3 -march=native : built on the box that runs it. -flto=auto : AmmarServer's archives hold LTO objects , so
+# the final link optimises across both. AmmarServer's CMakeLists sets CMAKE_C_FLAGS itself , so ours go in
+# through CMAKE_C_FLAGS_RELEASE , and gcc-ar / gcc-ranlib index the LTO archives.
+OPT_FLAGS="-O3 -DNDEBUG -march=native -mtune=native -flto=auto"
+
+cmake -S "$AMMARSERVER" -B "$AMMARSERVER/build" -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_FLAGS_RELEASE="$OPT_FLAGS" \
+      -DCMAKE_AR="$(command -v gcc-ar)" -DCMAKE_RANLIB="$(command -v gcc-ranlib)" > "$BUILD/cmake.log" 2>&1 \
+  || { tail -n 40 "$BUILD/cmake.log" >&2; exit 1; }
+# only the library target , not the Services/ applications that ship alongside it
+make -C "$AMMARSERVER/build" -j"$(nproc)" AmmarServer > "$BUILD/make.log" 2>&1 \
+  || { tail -n 60 "$BUILD/make.log" >&2; exit 1; }
+
+AMMARSERVER_LIBS=(
+  "$AMMARSERVER/src/AmmServerlib/libAmmarServer.a"
+  "$AMMARSERVER/src/Hashmap/libHashmap.a"
+  "$AMMARSERVER/src/InputParser/libInputParser_C.a"
+)
+for lib in "${AMMARSERVER_LIBS[@]}"; do
+  [ -f "$lib" ] || { echo "build.sh: $lib was not produced by the AmmarServer build" >&2; exit 1; }
+done
+
+# The batch kernels ( src/simd.h ) are SIMD : AVX-512 where the box has it , else AVX2. They have to give bit
+# for bit what the scalar reference gives , so they are checked here , on the box that will run them , with
+# the flags they will be built with ; the first instruction set that passes is the one the server gets.
+SIMD_FLAGS=""
+SIMD_OK=0
+for try in "" "-mno-avx512f" "-mno-avx512f -mno-avx2" "-DSTARFALL_NO_SIMD"; do
+  if cc -std=gnu11 -O3 -march=native -mtune=native -ffp-contract=off $try -o "$BUILD/simd_selftest" src/simd_selftest.c -lm \
+     && "$BUILD/simd_selftest"; then
+    SIMD_FLAGS="$try"
+    SIMD_OK=1
+    break
+  fi
+  echo "build.sh: SIMD self-test failed with '${try:-native}' , trying a narrower instruction set" >&2
+done
+[ "$SIMD_OK" = 1 ] || { echo "build.sh: even the scalar kernels fail their self-test" >&2; exit 1; }
+
+# -ffp-contract=off , at compile and at link ( where LTO compiles again ) : the bots recompute every step in
+# f32 , and a fused multiply-add rounds x + 5*dx differently from how they do.
+echo "== starfall"
+cc -std=gnu11 $OPT_FLAGS $SIMD_FLAGS -ffp-contract=off -Wall -Wextra -Wno-unused-parameter \
+   -I"$AMMARSERVER/src/AmmServerlib" \
+   -o "$BUILD/starfall" \
+   src/main.c src/net.c src/game.c src/http.c \
+   "${AMMARSERVER_LIBS[@]}" \
+   -lpthread -lrt -lm
+
+echo "== built $BUILD/starfall"
