@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Out on Parole Online</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0d0f14;color:#e8e4da;font:14px system-ui,-apple-system,"Segoe UI",sans-serif}
+  canvas{display:block;touch-action:none}
+  .panel{background:#14171ecc;border:1px solid #3a3f4c;border-radius:6px}
+  #hud{position:fixed;left:14px;top:12px;pointer-events:none;text-shadow:0 1px 3px #000;background:#14171eb3;border:1px solid #3a3f4c;border-radius:6px;padding:8px 12px}
+  #cash{font:700 30px/1 "Impact","Arial Narrow",sans-serif;color:#7dde6a;letter-spacing:.02em}
+  #take{color:#b8b2a3;margin-top:2px}
+  #stars{font-size:22px;letter-spacing:2px;color:#3a3f4c;height:26px}
+  #stars b{color:#ffd23f;font-weight:normal;text-shadow:0 0 6px #ffb000}
+  #car{color:#9fb4d8;font-size:13px}
+  #job{position:fixed;left:50%;top:10px;transform:translateX(-50%);padding:6px 14px;text-align:center;pointer-events:none;font-size:13px}
+  #job .t{color:#ffcf6b;font-weight:700;letter-spacing:.06em;text-transform:uppercase;font-size:12px}
+  #board{position:fixed;right:14px;top:12px;min-width:200px;padding:8px 10px;pointer-events:none}
+  #board h3,#feed h3{margin:0 0 4px;font-size:11px;color:#9a9484;letter-spacing:.12em;text-transform:uppercase}
+  #rows>div{display:flex;justify-content:space-between;gap:12px;font-variant-numeric:tabular-nums}
+  #feed{position:fixed;left:14px;bottom:14px;max-width:380px;pointer-events:none}
+  #feed div{background:#14171ecc;border-left:3px solid #ffcf6b;margin-top:4px;padding:3px 8px;border-radius:3px;animation:fade 10s forwards}
+  @keyframes fade{0%,80%{opacity:1}100%{opacity:0}}
+  #chat{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);width:min(420px,80vw);display:none}
+  #chat input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #4a5060;background:#14171e;color:#fff;font:inherit}
+  #big{position:fixed;left:50%;top:26%;transform:translateX(-50%);font:700 34px/1.1 "Impact","Arial Narrow",sans-serif;letter-spacing:.04em;text-align:center;
+       text-shadow:0 2px 0 #000,0 0 18px #000;pointer-events:none;opacity:0;transition:opacity .35s}
+  #big small{display:block;font:600 15px system-ui,sans-serif;letter-spacing:0;color:#e8e4da}
+  #msg{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);padding:6px 12px;pointer-events:none;opacity:0;transition:opacity .3s}
+  #help{position:fixed;right:14px;bottom:14px;color:#8a8577;font-size:12px;text-align:right;pointer-events:none;line-height:1.5}
+  #lot{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:14px 18px;display:none;min-width:320px}
+  #lot h2{margin:0;font:700 24px "Impact","Arial Narrow",sans-serif;letter-spacing:.04em;color:#ffcf6b}
+  #lot p{margin:4px 0 10px;color:#9a9484;font-size:13px}
+  #lot button{display:flex;width:100%;justify-content:space-between;gap:20px;margin:3px 0;padding:7px 10px;font:inherit;color:#e8e4da;
+              background:#1d212b;border:1px solid #3a3f4c;border-radius:4px;cursor:pointer}
+  #lot button:hover:not(:disabled){background:#2a3040;border-color:#ffcf6b}
+  #lot button:disabled{opacity:.4;cursor:default}
+  #lot button.own{border-color:#7dde6a}
+  #join{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at 50% 40%,#2a1f14,#0d0f14 70%)}
+  #join form{text-align:center;max-width:520px;padding:20px}
+  #join h1{font:700 64px/0.95 "Impact","Arial Narrow",sans-serif;margin:0;color:#ffcf6b;letter-spacing:.03em;text-shadow:0 4px 0 #6b3d0a}
+  #join h1 span{display:block;font-size:22px;color:#e8e4da;letter-spacing:.5em;text-shadow:none;margin-top:6px}
+  #join p{color:#b8b2a3;line-height:1.55}
+  #join input,#join button{font:inherit;padding:10px 14px;border-radius:4px;border:1px solid #4a5060;background:#14171e;color:#fff}
+  #join button{background:#ffcf6b;color:#1a1300;border:0;font-weight:700;cursor:pointer;letter-spacing:.04em}
+  #join .credit{font-size:12px;color:#7a7568;margin-top:22px}
+  #join a,#help a{color:#c9a75a}
+  #touch{display:none}
+  #stick{position:fixed;left:24px;bottom:24px;width:120px;height:120px;border-radius:50%;border:2px solid #ffffff30}
+  .tbtn{position:fixed;right:24px;width:72px;height:72px;border-radius:50%;background:#ffcf6b33;border:2px solid #ffcf6b88;color:#ffe9b8;font:700 15px system-ui}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><div id="cash">$0</div><div id="take">take 0</div><div id="stars"></div><div id="car">on foot</div></div>
+<div id="job" class="panel"><div class="t">the job</div><div id="jobtxt">word's going round…</div></div>
+<div id="board" class="panel"><h3>Biggest takes</h3><div id="rows"></div></div>
+<div id="feed"></div>
+<div id="big"></div>
+<div id="msg" class="panel"></div>
+<div id="chat"><input id="chatin" maxlength="120" placeholder="say something to everyone nearby…"></div>
+<div id="help">WASD move · <b>Space</b> hustle · <b>F</b> get in / out · <b>B</b> Dale's lot · <b>Enter</b> talk · <b>M</b> map · <b>N</b> sound · wheel zoom · <a href="index.html" style="pointer-events:auto">3D view</a></div>
+<div id="lot" class="panel"><h2>DALE'S LOT</h2><p>"Cash only, no questions. I'll have it waiting at the kerb."</p><div id="cars"></div>
+  <p style="margin:10px 0 0">Number keys buy · <b>F</b> on any road to get in · <b>Esc</b> closes</p></div>
+<div id="touch"><div id="stick"></div><button class="tbtn" id="thustle" style="bottom:110px">$</button><button class="tbtn" id="tcar" style="bottom:28px">CAR</button>
+  <button class="tbtn" id="tlot" style="bottom:192px;width:56px;height:56px;right:32px">LOT</button></div>
+<div id="join"><form id="jf">
+  <h1>OUT ON PAROLE<span>ONLINE</span></h1>
+  <p>Day three. You're out, you're broke, and the whole city is out here with you.<br>
+     Hustle the streets for loose change, wallets and phones, and if you're very lucky a briefcase or a bag of cash.
+     Keep your head down: every hustle draws heat. Save up for wheels at Dale's lot. And when the word goes round
+     about <b>the job</b>, get there.</p>
+  <input id="name" maxlength="16" placeholder="your name" autocomplete="off"> <button>Walk out</button>
+  <div class="credit">The city, the cars and the sounds come from <a href="https://github.com/shaydex-codes/outonparole" target="_blank" rel="noopener">Out on Parole</a> by shaydex.
+    Sounds: Kenney and OpenGameArt contributors (CC0).</div>
+</form></div>
+<script>
+"use strict";
+// ---------------------------------------------------------------- protocol ( docs/CORE.md and this game's extensions )
+const C_HELLO=0x01,C_MOVE=0x02,C_USE=0x03,C_LAYER=0x04,C_CHAT=0xA8,C_BUY=0xAA;
+const S_WELCOME=0x81,S_STATE=0x82,S_LEAVE=0x83,S_INFO=0x84,S_RESULT=0x85,S_HOTSPOT=0x86,S_TICK_END=0x87,S_REJECT=0x88,
+      S_CHAT=0xA3,S_FEED=0xA4,S_BOARD=0xA5,S_WALLET=0xA6,S_COPS=0xAD,S_CHASE=0xAE,S_SHOPS=0xB1,S_SHOP=0xB2,S_TIP=0xB3;
+const cops=new Map();let chased=0,shops=[];
+const FINDS=[["loose change","#c9c3b3"],["a wallet","#b98f5a"],["a phone","#8ec9ff"],["a watch","#ffd98a"],
+             ["a BRIEFCASE","#ff9de2"],["a BAG OF CASH","#7dde6a"]];
+const CARS=[null,// name , price , length , width , paint ( Out on Parole's own models )
+  ["Compact",300,19,10,"#c0392b"],["Hatchback",450,21,11,"#2e86c1"],["Sedan",700,24,11,"#95a5a6"],["Wagon",900,25,11,"#a0522d"],
+  ["Pickup",1200,26,12,"#d4ac0d"],["Minivan",1500,26,12,"#e8e8e8"],["SUV",2200,26,13,"#2c3440"],["Off-roader",3500,24,13,"#3c8d4f"]];
+const JACKETS=["#e67e22","#3d566e","#8e44ad","#16a085","#c0392b","#596275","#d35400","#b7950b"];
+const SKIN=["#f1c27d","#e0ac69","#c68642","#8d5524","#ffdbac","#a0522d"];
+const KIND_NAME={R:"the suburbs",S:"the shopping strip",B:"the boardwalk",D:"downtown",I:"the docks",P:"the park",X:"the police station",H:"the hospital"};
+const WORLD=10000;
+const td=new TextDecoder(),te=new TextEncoder();
+const $=id=>document.getElementById(id);
+
+function frame(op,body){ // body: array of [type,value]
+  let n=3;const parts=[];
+  for(const [t,v] of body){ if(t==="str"){const b=te.encode(v).slice(0,255);parts.push([t,b]);n+=1+b.length;}
+    else{parts.push([t,v]);n+={u8:1,u32:4,f32:4}[t];} }
+  const buf=new ArrayBuffer(n),dv=new DataView(buf);let p=0;
+  dv.setUint16(p,n-2,true);p+=2;dv.setUint8(p++,op);
+  for(const [t,v] of parts){
+    if(t==="u8")dv.setUint8(p++,v);else if(t==="u32"){dv.setUint32(p,v>>>0,true);p+=4;}
+    else if(t==="f32"){dv.setFloat32(p,v,true);p+=4;}else{dv.setUint8(p++,v.length);new Uint8Array(buf,p,v.length).set(v);p+=v.length;}
+  }
+  return new Uint8Array(buf);
+}
+
+// ---------------------------------------------------------------- sounds ( Out on Parole's CC0 effects , copied to web/sfx by build.sh )
+const SFX={};let soundOn=true;
+for(const n of ["cash","pickup","door","ui","punch"]){const a=new Audio("sfx/"+n+".ogg");a.preload="auto";SFX[n]=a;}
+function play(n,vol=0.6,rate=1){if(!soundOn)return;const a=SFX[n];if(!a)return;try{const c=a.cloneNode();c.volume=vol;c.playbackRate=rate;c.play().catch(()=>{});}catch(e){}}
+
+// ---------------------------------------------------------------- the city ( web/city.json , made from Out on Parole's world.c by build.sh )
+const GROUND={R:"#34482c",S:"#4a4846",B:"#cdb98a",D:"#55575e",I:"#4a463e",P:"#2f5a2c",X:"#4d5059",H:"#5a5d63"};
+let city=null;const lots=[],solidRects=[],blockRects=[];let mini=null;
+function hash(a,b){let h=(a*374761393+b*668265263)|0;h=(h^(h>>>13))*1274126177|0;return((h^(h>>>16))>>>0)/4294967296;}
+function spans(a,e,ss){const out=[];let cur=a;for(const [s,w] of ss){out.push([cur,s-1]);cur=s+w;}out.push([cur,e]);return out;}
+fetch("city.json").then(r=>r.json()).then(c=>{
+  city=c;const C=c.cell;
+  for(const b of c.blocks){
+    const [c0,r0,c1,r1]=b.r;blockRects.push({k:b.k,x0:c0*C,y0:r0*C,x1:(c1+1)*C,y1:(r1+1)*C,i:b.i,j:b.j,sx:b.sx,sy:b.sy});
+    for(const [xa,xb] of spans(c0,c1,b.sx))for(const [ya,yb] of spans(r0,r1,b.sy))
+      lots.push({k:b.k,x0:xa*C,y0:ya*C,x1:(xb+1)*C,y1:(yb+1)*C,h:hash(xa*7+b.i,ya*13+b.j)});
+  }
+  for(const [a,b2,c2,d,k] of c.solids)solidRects.push({k,x0:a*C,y0:b2*C,x1:(c2+1)*C,y1:(d+1)*C,h:hash(a,b2)});
+  for(const l of lots)l.solid=solidRects.find(s=>s.x0>=l.x0&&s.x1<=l.x1&&s.y0>=l.y0&&s.y1<=l.y1)||null;
+  buildMini();updateJob();
+}).catch(()=>{});
+function districtAt(x,y){for(const b of blockRects)if(x>=b.x0&&x<b.x1&&y>=b.y0&&y<b.y1)return b.k;return null;}
+function buildMini(){
+  const s=200,cv=document.createElement("canvas");cv.width=cv.height=s;const m=cv.getContext("2d"),k=s/WORLD;
+  m.fillStyle="#26282e";m.fillRect(0,0,s,s);
+  for(const b of blockRects){m.fillStyle=GROUND[b.k];m.fillRect(b.x0*k,b.y0*k,(b.x1-b.x0)*k,(b.y1-b.y0)*k);}
+  for(const b of blockRects){m.fillStyle="#2b2d33";for(const [a,w] of b.sx)m.fillRect(a*25*k,b.y0*k,w*25*k,(b.y1-b.y0)*k);
+    for(const [a,w] of b.sy)m.fillRect(b.x0*k,a*25*k,(b.x1-b.x0)*k,w*25*k);}
+  m.fillStyle="#15161a";for(const r of solidRects)m.fillRect(r.x0*k,r.y0*k,(r.x1-r.x0)*k,(r.y1-r.y0)*k);
+  mini=cv;
+}
+
+// ---------------------------------------------------------------- state
+let ws=null,myId=0,me={x:5000,y:5000,tx:5000,ty:5000,flags:0,ang:0,step:0},balance=0n,cash=0,heat=0,myCar=0,layer=0,tick=0;
+const others=new Map(); // id -> {x,y,tx,ty,flags,ang,step,bubble,bubbleUntil,seen}
+const names=new Map();
+let hot={x:5000,y:5000,r:200,since:0},jobKind=null;
+let moveSeq=1,useSeq=1,layerSeq=1,lastDir=[0,0],lastUseAt=0,zoom=2,showMap=false;
+
+// Where the game is : AmmarServer's /net.json names the game server's own WebSocket port ; served through the
+// challenge's bridge there is no net.json , and the socket is /ws on this very host.
+async function wsURL(){
+  const proto=location.protocol==="https:"?"wss://":"ws://",q=new URLSearchParams(location.search);
+  if(q.get("ws"))return q.get("ws");
+  try{const r=await fetch("net.json",{cache:"no-store"});
+    if(r.ok){const j=await r.json();if(j&&j.ws_port)return proto+location.hostname+":"+j.ws_port+(j.ws_path||"/ws");}}catch(e){}
+  return proto+location.host+"/ws";
+}
+async function connect(name){
+  ws=new WebSocket(await wsURL());
+  ws.binaryType="arraybuffer";
+  let pending=new Uint8Array(0);
+  ws.onopen=()=>{ws.send(frame(C_HELLO,[["str",name]]));};
+  ws.onclose=()=>{say("Lost the connection. Reload to walk back in.",60000);};
+  ws.onmessage=ev=>{
+    const chunk=new Uint8Array(ev.data);
+    const all=new Uint8Array(pending.length+chunk.length);all.set(pending);all.set(chunk,pending.length);
+    const dv=new DataView(all.buffer);let p=0;
+    while(p+2<=all.length){
+      const len=dv.getUint16(p,true);if(p+2+len>all.length)break;
+      onFrame(all[p+2],dv,p+3,len-1);p+=2+len;
+    }
+    pending=all.slice(p);
+  };
+}
+function rstr(dv,p){const n=dv.getUint8(p);return [td.decode(new Uint8Array(dv.buffer,p+1,n)),p+1+n];}
+
+function onFrame(op,dv,p,n){
+  switch(op){
+    case S_WELCOME:{myId=dv.getUint32(p,true);me.x=me.tx=dv.getFloat32(p+8,true);me.y=me.ty=dv.getFloat32(p+12,true);
+      const [nm]=rstr(dv,p+16);names.set(myId,nm);big("DAY THREE","you're out. stay out.","#ffcf6b",2600);break;}
+    case S_COPS:{const cnt=dv.getUint8(p),now=performance.now();
+      for(let i=0,q=p+1;i<cnt;i++,q+=12){const id=dv.getUint16(q,true);let o=cops.get(id);const x=dv.getFloat32(q+2,true),y=dv.getFloat32(q+6,true);
+        if(!o){o={x,y,tx:x,ty:y,ang:0};cops.set(id,o);}o.tx=x;o.ty=y;o.ang=dv.getUint8(q+10)/256*Math.PI*2;o.seen=now;}break;}
+    case S_CHASE:{const w=dv.getUint8(p);chased=w===1?performance.now():0;
+      if(w===2)big("LOST THEM","the heat's off , for now","#7dde6a",2600);break;}
+    case S_SHOPS:{shops=[];for(let i=0,q=p+1;i<dv.getUint8(p);i++,q+=17)shops.push([dv.getFloat32(q,true),dv.getFloat32(q+4,true),dv.getFloat32(q+8,true),dv.getFloat32(q+12,true)]);break;}
+    case S_SHOP:{const r=dv.getUint8(p),cost=dv.getUint32(p+1,true);
+      if(r===1){big("CLEAN SLATE","a respray for $"+cost+" · nobody's looking for you now","#ff7ad9",2800);chased=0;}
+      else if(r===2)say("A respray's $"+cost+". You haven't got it.");else if(r===3)say("Not with the police watching. Lose them first.");break;}
+    case S_TIP:{const w=dv.getUint8(p),nm=names.get(dv.getUint32(p+1,true))||"somebody",amt=dv.getUint32(p+5,true);
+      if(w===1)big("SNITCHED ON",nm+" called the police on you","#ff9c4d",2800);
+      else if(w===3)big("BOUNTY","+$"+amt.toLocaleString()+" · the police picked "+nm+" up","#7dde6a",3000);break;}
+    case S_INFO:{const id=dv.getUint32(p,true);const [nm]=rstr(dv,p+4);names.set(id,nm);break;}
+    case S_STATE:{const cnt=dv.getUint16(p+4,true);let q=p+6;const now=performance.now();
+      for(let i=0;i<cnt;i++,q+=13){const id=dv.getUint32(q,true),x=dv.getFloat32(q+4,true),y=dv.getFloat32(q+8,true),f=dv.getUint8(q+12);
+        let o=others.get(id);if(!o){o={x,y,tx:x,ty:y,flags:f,ang:hash(id,1)*6.28,step:0,bubble:"",bubbleUntil:0};others.set(id,o);}
+        o.tx=x;o.ty=y;o.flags=f;o.seen=now;}
+      break;}
+    case S_LEAVE:{const cnt=dv.getUint16(p+4,true);for(let i=0;i<cnt;i++)others.delete(dv.getUint32(p+6+i*4,true));break;}
+    case S_RESULT:{const out=dv.getUint16(p+4,true);balance=dv.getBigUint64(p+6,true);showFind(out);break;}
+    case S_HOTSPOT:{hot={x:dv.getFloat32(p+4,true),y:dv.getFloat32(p+8,true),r:dv.getFloat32(p+12,true),since:performance.now()};updateJob();break;}
+    case S_TICK_END:{tick=dv.getUint32(p,true);me.tx=dv.getFloat32(p+8,true);me.ty=dv.getFloat32(p+12,true);me.flags=dv.getUint8(p+16);
+      const l=dv.getUint8(p+17);if(l!==layer){layer=l;play("door",0.5);updateHud();}else updateStars();break;}
+    case S_REJECT:{const o=dv.getUint8(p),r=dv.getUint8(p+1);
+      if(o===C_LAYER&&r===16)say(layer?"You can only get out where you can stand.":"Cars stay on the asphalt. Find a road.");
+      else if(o===C_LAYER&&r===17)say("You need wheels first. Press B for Dale's lot.");
+      else if(o===C_BUY&&r===2)say("Dale doesn't do credit. Not enough cash.");break;}
+    case S_CHAT:{const id=dv.getUint32(p,true);const [t]=rstr(dv,p+4);
+      const o=id===myId?me:others.get(id);if(o){o.bubble=t;o.bubbleUntil=performance.now()+6000;}break;}
+    case S_FEED:{const type=dv.getUint8(p);const id=dv.getUint32(p+1,true);const [nm,q]=rstr(dv,p+5);const extra=dv.getUint16(q,true);
+      if(type===1)feed("💰 "+nm+" just walked off with a BAG OF CASH");
+      else if(type===2&&CARS[extra])feed("🚗 "+nm+" drove a "+CARS[extra][0]+" off Dale's lot");
+      else if(type===4)feed("🚨 "+nm+" got picked up by the police with $"+extra.toLocaleString()+" on them");
+      else if(type===3)feed("📞 Word is there's a job going down in "+(jobKind?KIND_NAME[jobKind]:"the city")+".");break;}
+    case S_BOARD:{const cnt=dv.getUint8(p);let q=p+1,html="";
+      for(let i=0;i<cnt;i++){const id=dv.getUint32(q,true),b=dv.getBigUint64(q+4,true);const [nm,q2]=rstr(dv,q+12);q=q2;
+        html+=`<div><span>${i+1}. ${esc(nm)}${id===myId?" ★":""}</span><span>${b.toLocaleString()}</span></div>`;}
+      $("rows").innerHTML=html||'<div style="color:#8a8577">nobody has scored yet</div>';break;}
+    case S_WALLET:{const c=dv.getUint32(p,true),h=dv.getUint16(p+4,true),car=dv.getUint8(p+6),why=dv.getUint8(p+7);
+      const lost=cash-c;cash=c;heat=h;
+      if(why===3){big("BUSTED","they took $"+lost.toLocaleString()+" off you","#ff4d4d",3200);play("punch",0.8);}
+      if(why===5){big("PICKED UP","the police took $"+lost.toLocaleString()+" off you","#ff4d4d",3200);play("punch",0.9);}
+      if(why===2){play("ui",0.7);if(car!==myCar)big("NEW WHEELS","a "+CARS[car][0]+", waiting at the kerb. F on a road to get in.","#7dde6a",2600);}
+      myCar=car;updateHud();renderLot();break;}
+  }
+}
+function esc(s){return s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function feed(t){const d=document.createElement("div");d.textContent=t;const f=$("feed");f.appendChild(d);
+  while(f.children.length>5)f.removeChild(f.firstChild);setTimeout(()=>d.remove(),10000);}
+let bigTimer=0,msgTimer=0;
+function big(t,sub,color,ms){const el=$("big");el.innerHTML=esc(t)+(sub?"<small>"+esc(sub)+"</small>":"");el.style.color=color;el.style.opacity=1;
+  clearTimeout(bigTimer);bigTimer=setTimeout(()=>el.style.opacity=0,ms);}
+function say(t,ms=2600){const el=$("msg");el.textContent=t;el.style.opacity=1;clearTimeout(msgTimer);msgTimer=setTimeout(()=>el.style.opacity=0,ms);}
+function showFind(o){
+  big("+ "+FINDS[o][0],null,FINDS[o][1],o>=4?3200:1100);
+  play(o>=4?"pickup":"cash",o>=4?0.9:0.45,o>=4?1:0.9+o*0.06);
+  for(let i=0;i<(o>=4?50:5+o*3);i++)sparks.push({x:me.x,y:me.y-6,vx:(Math.random()-.5)*(1.5+o*.6),vy:-Math.random()*(1.5+o*.5)-.5,life:1,c:FINDS[o][1]});
+  updateHud();}
+function stars(f){const m=(f>>4)&7;return m<=5?m:0;}
+function updateStars(){const n=stars(me.flags);let s="";for(let i=0;i<5;i++)s+=i<n?"<b>★</b>":"★";if($("stars").innerHTML!==s)$("stars").innerHTML=s;}
+function updateHud(){$("cash").textContent="$"+cash.toLocaleString();$("take").textContent="take "+balance.toLocaleString();
+  $("car").textContent=layer===1&&myCar?"driving the "+CARS[myCar][0]+" · heat cools fast":myCar?"your "+CARS[myCar][0]+" is a phone call away · F on a road":"on foot";updateStars();}
+function updateJob(){jobKind=districtAt(hot.x,hot.y);}
+
+// ---------------------------------------------------------------- Dale's lot
+function renderLot(){let h="";for(let i=1;i<CARS.length;i++){const c=CARS[i];
+  h+=`<button data-car="${i}" class="${myCar===i?"own":""}" ${cash<c[1]&&myCar!==i?"disabled":""}><span>${i}. ${c[0]}${myCar===i?" (yours)":""}</span><span>$${c[1].toLocaleString()}</span></button>`;}
+  $("cars").innerHTML=h;}
+$("cars").addEventListener("click",e=>{const b=e.target.closest("button");if(b&&!b.disabled)buy(+b.dataset.car);});
+function buy(i){if(i>=1&&i<CARS.length&&i!==myCar)send(frame(C_BUY,[["u8",i]]));}
+function toggleLot(on){const el=$("lot");const show=on??el.style.display!=="block";el.style.display=show?"block":"none";if(show){renderLot();play("ui",0.4);}}
+
+// ---------------------------------------------------------------- input
+const keys=new Set();
+function send(f){if(ws&&ws.readyState===1)ws.send(f);}
+function updateDir(){
+  let dx=0,dy=0;
+  if(keys.has("a")||keys.has("arrowleft"))dx-=1;if(keys.has("d")||keys.has("arrowright"))dx+=1;
+  if(keys.has("w")||keys.has("arrowup"))dy-=1;if(keys.has("s")||keys.has("arrowdown"))dy+=1;
+  if(stickDir){dx=stickDir[0];dy=stickDir[1];}
+  if(dx!==lastDir[0]||dy!==lastDir[1]){lastDir=[dx,dy];send(frame(C_MOVE,[["u32",moveSeq++],["f32",dx],["f32",dy]]));}
+}
+function hustle(){const now=performance.now();if(now-lastUseAt<1000)return;lastUseAt=now;send(frame(C_USE,[["u32",useSeq++]]));}
+function carToggle(){if(!myCar&&layer===0){say("You need wheels first. Press B for Dale's lot.");return;}send(frame(C_LAYER,[["u32",layerSeq++],["u8",layer?0:1]]));}
+const chatBox=$("chat"),chatIn=$("chatin");
+addEventListener("keydown",e=>{
+  if($("join").style.display!=="none")return;
+  if(chatBox.style.display==="block"){
+    if(e.key==="Enter"){const t=chatIn.value.trim();if(t)send(frame(C_CHAT,[["str",t]]));chatIn.value="";chatBox.style.display="none";chatIn.blur();}
+    else if(e.key==="Escape"){chatBox.style.display="none";chatIn.blur();}
+    return;}
+  const k=e.key.toLowerCase();
+  if(k==="escape"){toggleLot(false);showMap=false;return;}
+  if($("lot").style.display==="block"&&k>="1"&&k<="8"){buy(+k);return;}
+  if(k==="enter"){chatBox.style.display="block";chatIn.focus();keys.clear();updateDir();e.preventDefault();return;}
+  if(k===" "||k==="e"){hustle();e.preventDefault();return;}
+  if(k==="f"){if(!e.repeat)carToggle();return;}
+  if(k==="b"){toggleLot();return;}
+  if(k==="m"){showMap=!showMap;return;}
+  if(k==="n"){soundOn=!soundOn;say(soundOn?"sound on":"sound off",1200);return;}
+  keys.add(k);updateDir();});
+addEventListener("keyup",e=>{keys.delete(e.key.toLowerCase());updateDir();});
+addEventListener("blur",()=>{keys.clear();updateDir();});
+addEventListener("wheel",e=>{zoom=Math.min(4,Math.max(0.5,zoom*(e.deltaY>0?0.9:1.1)));},{passive:true});
+let stickDir=null;const stick=$("stick");
+if("ontouchstart" in window){$("touch").style.display="block";$("help").style.display="none";}
+stick.addEventListener("touchmove",e=>{const r=stick.getBoundingClientRect(),t=e.touches[0];
+  const dx=t.clientX-(r.left+r.width/2),dy=t.clientY-(r.top+r.height/2),l=Math.hypot(dx,dy);
+  stickDir=l<10?[0,0]:[+(dx/l).toFixed(2),+(dy/l).toFixed(2)];updateDir();e.preventDefault();},{passive:false});
+stick.addEventListener("touchend",()=>{stickDir=[0,0];updateDir();stickDir=null;});
+$("thustle").addEventListener("touchstart",e=>{hustle();e.preventDefault();},{passive:false});
+$("tcar").addEventListener("touchstart",e=>{carToggle();e.preventDefault();},{passive:false});
+$("tlot").addEventListener("touchstart",e=>{toggleLot();e.preventDefault();},{passive:false});
+
+$("jf").addEventListener("submit",e=>{e.preventDefault();
+  const n=$("name").value.trim()||"parolee";$("join").style.display="none";play("ui",0.01);connect(n);});
+$("name").focus();
+{const q=new URLSearchParams(location.search);if(q.get("zoom"))zoom=+q.get("zoom")||zoom;
+ if(q.get("name")){$("join").style.display="none";connect(q.get("name"));}}
+
+// ---------------------------------------------------------------- drawing
+const cv=$("c"),g=cv.getContext("2d");
+const lightCv=document.createElement("canvas"),lg=lightCv.getContext("2d");
+let W=0,H=0,dpr=1;
+function resize(){dpr=Math.min(2,devicePixelRatio||1);W=innerWidth;H=innerHeight;cv.width=W*dpr;cv.height=H*dpr;cv.style.width=W+"px";cv.style.height=H+"px";
+  lightCv.width=Math.ceil(W/2);lightCv.height=Math.ceil(H/2);}
+addEventListener("resize",resize);resize();
+const sparks=[];
+function ease(o){const dx=o.tx-o.x,dy=o.ty-o.y,d2=dx*dx+dy*dy;
+  if(d2>2500){o.x=o.tx;o.y=o.ty;return;}
+  if(d2>0.04){const want=Math.atan2(dy,dx);let da=want-o.ang;while(da>Math.PI)da-=6.283;while(da<-Math.PI)da+=6.283;o.ang+=da*0.3;o.step+=Math.sqrt(d2)*0.35;}
+  o.x+=dx*0.35;o.y+=dy*0.35;}
+// the time of day : the same for everyone , a 20 minute day
+function nightAmount(){const t=(Date.now()/1000%1200)/1200;const c=Math.cos(t*6.2832);return Math.min(1,Math.max(0,c*0.9+0.35));}
+
+let view={x0:0,y0:0,x1:0,y1:0};
+function inView(r,m=40){return r.x1>view.x0-m&&r.x0<view.x1+m&&r.y1>view.y0-m&&r.y0<view.y1+m;}
+
+function drawCity(now,night){
+  // past the edges of the world : the sea to the east and south ( Out on Parole's coast ) , more city west and north
+  g.fillStyle="#173248";g.fillRect(WORLD,-2000,3000,WORLD+5000);g.fillRect(-2000,WORLD,WORLD+2000,3000);
+  g.strokeStyle="#ffffff18";g.lineWidth=2;
+  for(let i=0;i<40;i++){const o=(now/60+i*137)%500;g.beginPath();g.moveTo(WORLD+40+o,(i*331)%WORLD);g.lineTo(WORLD+70+o,(i*331)%WORLD+4);g.stroke();}
+  g.fillStyle="#1d2026";g.fillRect(-2000,-2000,WORLD+2000,2000);g.fillRect(-2000,0,2000,WORLD);
+  // asphalt everywhere between blocks , then the blocks on top of it
+  g.fillStyle="#2c2e33";g.fillRect(Math.max(0,view.x0-50),Math.max(0,view.y0-50),Math.min(WORLD,view.x1+50)-Math.max(0,view.x0-50),Math.min(WORLD,view.y1+50)-Math.max(0,view.y0-50));
+  if(!city)return;
+  for(const b of blockRects){if(!inView(b))continue;
+    g.fillStyle=b.k==="B"?"#d8c9a0":"#6b6e74";g.fillRect(b.x0,b.y0,b.x1-b.x0,b.y1-b.y0);           // pavement
+    g.fillStyle="#2c2e33";
+    for(const [a,w] of b.sx)g.fillRect(a*25+2,b.y0,w*25-4,b.y1-b.y0);
+    for(const [a,w] of b.sy)g.fillRect(b.x0,a*25+2,b.x1-b.x0,w*25-4);
+  }
+  // lane markings on the arterials
+  g.lineWidth=1.4;
+  for(const [a,w,av] of city.cols){const x=(a+w/2)*25;if(x<view.x0-60||x>view.x1+60)continue;
+    g.strokeStyle=av?"#d9b23c":"#d8d8d0aa";g.setLineDash(av?[]:[10,12]);g.beginPath();
+    if(av){g.moveTo(x-1.5,Math.max(0,view.y0));g.lineTo(x-1.5,Math.min(WORLD,view.y1));g.moveTo(x+1.5,Math.max(0,view.y0));g.lineTo(x+1.5,Math.min(WORLD,view.y1));}
+    else{g.moveTo(x,Math.max(0,view.y0));g.lineTo(x,Math.min(WORLD,view.y1));}g.stroke();}
+  for(const [a,w,av] of city.rows){const y=(a+w/2)*25;if(y<view.y0-60||y>view.y1+60)continue;
+    g.strokeStyle=av?"#d9b23c":"#d8d8d0aa";g.setLineDash(av?[]:[10,12]);g.beginPath();
+    if(av){g.moveTo(Math.max(0,view.x0),y-1.5);g.lineTo(Math.min(WORLD,view.x1),y-1.5);g.moveTo(Math.max(0,view.x0),y+1.5);g.lineTo(Math.min(WORLD,view.x1),y+1.5);}
+    else{g.moveTo(Math.max(0,view.x0),y);g.lineTo(Math.min(WORLD,view.x1),y);}g.stroke();}
+  g.setLineDash([]);
+  // zebra crossings where arterials meet
+  g.fillStyle="#e8e8e0aa";
+  for(const [ca,cw] of city.cols)for(const [ra,rw] of city.rows){const x0=ca*25,y0=ra*25,x1=(ca+cw)*25,y1=(ra+rw)*25;
+    if(x1<view.x0-40||x0>view.x1+40||y1<view.y0-40||y0>view.y1+40)continue;
+    for(let x=x0+3;x<x1-2;x+=6){g.fillRect(x,y0-9,3,7);g.fillRect(x,y1+2,3,7);}
+    for(let y=y0+3;y<y1-2;y+=6){g.fillRect(x0-9,y,7,3);g.fillRect(x1+2,y,7,3);}}
+  // the lots
+  for(const l of lots){if(!inView(l))continue;drawLot(l,night);}
+  for(const s of solidRects){if(!inView(s))continue;drawSolid(s,night);}
+}
+function rr(x,y,w,h,r){g.beginPath();g.roundRect(x,y,w,h,r);g.fill();}
+function tree(x,y,r,c){g.fillStyle="#0000003a";g.beginPath();g.arc(x+3,y+3,r,0,7);g.fill();g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill();
+  g.fillStyle="#ffffff14";g.beginPath();g.arc(x-r*.3,y-r*.3,r*.5,0,7);g.fill();}
+function palm(x,y,r){g.strokeStyle="#4f7a2e";g.lineWidth=2.4;for(let i=0;i<6;i++){const a=i*1.047;g.beginPath();g.moveTo(x,y);g.lineTo(x+Math.cos(a)*r,y+Math.sin(a)*r);g.stroke();}
+  g.fillStyle="#6b4a2a";g.beginPath();g.arc(x,y,2,0,7);g.fill();}
+function drawLot(l,night){
+  const p=5,x0=l.x0+p,y0=l.y0+p,w=l.x1-l.x0-2*p,h=l.y1-l.y0-2*p,hh=l.h;
+  if(w<6||h<6)return;
+  g.fillStyle=GROUND[l.k];g.fillRect(x0,y0,w,h);
+  switch(l.k){
+    case "R":{ // a yard : the house on it is one of the solids ( drawSolid ) ; a driveway to it , a tree or two
+      const s=l.solid;
+      if(s){g.fillStyle="#9a9a96";g.fillRect((s.x0+s.x1)/2-6,s.y1,12,y0+h-s.y1);}
+      const side=s&&(s.x0+s.x1)/2<(x0+x0+w)/2;
+      tree(x0+w*(side?0.82:0.18),y0+h*0.25,Math.min(w,h)*0.12,"#2f6b2a");
+      if(hh>0.6)tree(x0+w*(side?0.8:0.2),y0+h*0.78,Math.min(w,h)*0.09,"#3b7a31");
+      break;}
+    case "S":{ // parking in front of the shop ( the shop is a solid )
+      const top=l.solid?l.solid.y1+3:y0;g.fillStyle="#45474b";g.fillRect(x0+2,top,w-4,y0+h-2-top);
+      g.strokeStyle="#ffffff55";g.lineWidth=1;for(let x=x0+10;x<x0+w-6;x+=13){g.beginPath();g.moveTo(x,top+2);g.lineTo(x,top+16);g.stroke();}
+      break;}
+    case "B":{ // the boardwalk : umbrellas , towels , palms in the sand ( the shack is a solid )
+      g.fillStyle="#a07a4a";for(let x=x0;x<x0+w;x+=6)g.fillRect(x,y0+h-12,4,10);                       // boardwalk planks
+      for(let i=0;i<7;i++){const ux=x0+10+hash(i,l.x0)*(w-20),uy=y0+h*0.5+hash(l.y0,i)*(h*0.35);if(l.solid&&ux>l.solid.x0-6&&ux<l.solid.x1+6&&uy<l.solid.y1+6)continue;
+        g.fillStyle=["#ff6b6b","#4dabf7","#ffd43b","#69db7c","#f783ac"][(i+Math.floor(hh*5))%5];
+        if(i%2){g.fillRect(ux-5,uy-2,10,5);}else{g.beginPath();g.arc(ux,uy,6,0,7);g.fill();g.fillStyle="#ffffff88";g.beginPath();g.arc(ux,uy,1.5,0,7);g.fill();}}
+      {const side=l.solid&&(l.solid.x0+l.solid.x1)/2<x0+w/2;palm(x0+w*(side?0.85:0.15),y0+h*0.25,10);palm(x0+w*(side?0.7:0.3),y0+h*0.75,8);}
+      break;}
+    case "D":{ g.fillStyle="#62656c";for(let x=x0;x<x0+w;x+=12)g.fillRect(x,y0,1,h);for(let y=y0;y<y0+h;y+=12)g.fillRect(x0,y,w,1);
+      tree(x0+6,y0+6,4,"#2f6b2a");tree(x0+w-6,y0+h-6,4,"#2f6b2a");break;}
+    case "I":{ // a yard of containers around the warehouse
+      const cc=["#a83a2a","#2a5fa8","#c9862a","#3a8a4a","#6a6a6a"];
+      for(let i=0;i<5;i++){const cx=x0+4+hash(l.x0+i,l.y0)*(w-26),cy=y0+4+hash(l.y0,l.x0+i)*(h-10);
+        if(cy>y0+h*0.25&&cy<y0+h*0.7&&cx>x0+w*0.2&&cx<x0+w*0.75)continue;g.fillStyle=cc[(i+Math.floor(hh*5))%5];g.fillRect(cx,cy,22,8);}
+      break;}
+    case "P":{ // the park : a pond , paths , trees
+      g.strokeStyle="#bfae86";g.lineWidth=6;g.beginPath();g.moveTo(x0,y0+h*0.5);g.quadraticCurveTo(x0+w*0.5,y0+h*0.2,x0+w,y0+h*0.55);
+      g.moveTo(x0+w*0.45,y0);g.quadraticCurveTo(x0+w*0.6,y0+h*0.5,x0+w*0.4,y0+h);g.stroke();
+      g.fillStyle="#2a5d7a";g.beginPath();g.ellipse(x0+w*0.7,y0+h*0.75,w*0.12,h*0.08,0.3,0,7);g.fill();
+      for(let i=0;i<40;i++){const tx=x0+hash(i,l.x0)*w,ty=y0+hash(l.y0,i)*h;tree(tx,ty,5+hash(i,i)*5,i%3?"#2b6326":"#367a2d");}
+      break;}
+    case "X":case "H":{ g.fillStyle="#3c3f46";for(let i=0;i<8;i++)g.fillRect(x0+10+i*14,y0+h-30,10,20);break;}
+  }
+}
+function drawSolid(s,night){
+  const x=s.x0+1,y=s.y0+1,w=s.x1-s.x0-2,h=s.y1-s.y0-2;
+  const sh=s.k==="T"?16:s.k==="W"?7:s.k==="h"||s.k==="b"?4:10;
+  g.fillStyle="#00000055";g.fillRect(x+sh*0.6,y+sh,w,h);
+  if(s.k==="h"){ // a house : a pitched roof , ridge along the longer side
+    const roof=["#7a3b2e","#5d4b3c","#3f4a56","#8a6a3a","#6b2f2f"][Math.floor(hash(s.x0/25,9)*5)];
+    g.fillStyle=roof;g.fillRect(x,y,w,h);g.fillStyle="#ffffff22";
+    if(w>=h){g.fillRect(x,y,w,h/2);g.strokeStyle="#00000055";g.lineWidth=1;g.beginPath();g.moveTo(x,y+h/2);g.lineTo(x+w,y+h/2);g.stroke();}
+    else{g.fillRect(x,y,w/2,h);g.strokeStyle="#00000055";g.lineWidth=1;g.beginPath();g.moveTo(x+w/2,y);g.lineTo(x+w/2,y+h);g.stroke();}
+    if(night>0.4&&s.h>0.3){g.fillStyle="#ffd98a";g.fillRect(x+w*0.2,y+h-2,4,2);}
+  }else if(s.k==="s"){ // a shop : a flat roof , the awning along the front
+    g.fillStyle=["#8b8f96","#a59a8a","#7d7468","#94877a"][Math.floor(s.h*4)];g.fillRect(x,y,w,h);
+    g.fillStyle="#00000022";g.fillRect(x+3,y+3,w-6,h-6);
+    const aw=["#c0392b","#2e86c1","#27ae60","#d4ac0d","#8e44ad","#e67e22"][Math.floor(s.h*6)];
+    for(let xx=x;xx<x+w;xx+=8){g.fillStyle=((xx-x)/8)%2<1?aw:"#f2efe6";g.fillRect(xx,y+h,Math.min(8,x+w-xx),6);}
+    if(night>0.4){g.fillStyle="#fff2c0";g.globalAlpha=0.5*night;g.fillRect(x+3,y+h-3,w-6,3);g.globalAlpha=1;}
+  }else if(s.k==="b"){ // a beach shack
+    g.fillStyle="#e9e1cf";g.fillRect(x,y,w,h);
+    const aw=["#e74c3c","#16a085","#f39c12","#2980b9"][Math.floor(s.h*4)];
+    for(let xx=x;xx<x+w;xx+=6){g.fillStyle=((xx-x)/6)%2<1?aw:"#fff";g.fillRect(xx,y+h,Math.min(6,x+w-xx),5);}
+  }else if(s.k==="T"){ // a tower : dark glass , a lit window grid at night , a roof unit
+    g.fillStyle=["#2b3a4a","#34404d","#3d3a44","#283845"][Math.floor(s.h*4)];g.fillRect(x,y,w,h);
+    g.strokeStyle="#ffffff20";g.lineWidth=1;g.strokeRect(x+3,y+3,w-6,h-6);
+    g.fillStyle="#5a6470";g.fillRect(x+w*0.35,y+h*0.35,w*0.3,h*0.3);
+  }else if(s.k==="W"){ // a warehouse : corrugated roof
+    g.fillStyle="#7c848a";g.fillRect(x,y,w,h);g.fillStyle="#6a7176";for(let yy=y;yy<y+h;yy+=5)g.fillRect(x,yy,w,2);
+  }else if(s.k==="X"){ // the police station
+    g.fillStyle="#3c4a66";g.fillRect(x,y,w,h);g.fillStyle="#26334d";g.fillRect(x+8,y+8,w-16,h-16);
+    g.fillStyle="#fff";g.font="bold 22px system-ui";g.textAlign="center";g.fillText("POLICE",x+w/2,y+h/2+8);
+  }else{ // the hospital
+    g.fillStyle="#e4e6ea";g.fillRect(x,y,w,h);g.fillStyle="#c9ccd2";g.fillRect(x+8,y+8,w-16,h-16);
+    g.fillStyle="#d33";g.fillRect(x+w/2-6,y+h/2-20,12,40);g.fillRect(x+w/2-20,y+h/2-6,40,12);
+  }
+}
+function drawJob(now){
+  const pulse=0.5+0.5*Math.sin(now/300);
+  const hg=g.createRadialGradient(hot.x,hot.y,10,hot.x,hot.y,hot.r);
+  hg.addColorStop(0,`rgba(255,190,80,${0.16+0.06*pulse})`);hg.addColorStop(1,"rgba(255,190,80,0)");
+  g.fillStyle=hg;g.beginPath();g.arc(hot.x,hot.y,hot.r,0,7);g.fill();
+  g.strokeStyle=`rgba(255,207,107,${0.35+0.25*pulse})`;g.lineWidth=2;g.setLineDash([10,10]);g.lineDashOffset=-now/40;
+  g.beginPath();g.arc(hot.x,hot.y,hot.r,0,7);g.stroke();g.setLineDash([]);g.lineDashOffset=0;
+}
+function drawCar(o,model,mine,now){
+  const c=CARS[model]||CARS[3],L=c[2],Wd=c[3];
+  g.save();g.translate(o.x,o.y);g.rotate(o.ang);
+  g.fillStyle="#00000055";rr(-L/2+2,-Wd/2+3,L,Wd,3);
+  g.fillStyle=c[4];rr(-L/2,-Wd/2,L,Wd,3);
+  g.fillStyle="#1b2430";rr(L*0.05,-Wd/2+1.5,L*0.22,Wd-3,1.5);rr(-L*0.38,-Wd/2+1.5,L*0.16,Wd-3,1.5);  // windscreen , rear window
+  if(model===5){g.fillStyle="#00000055";g.fillRect(-L/2+1,-Wd/2+1.5,L*0.32,Wd-3);}               // the pickup's bed
+  if(model===8){g.fillStyle="#222";g.beginPath();g.arc(-L/2-1,0,3,0,7);g.fill();}                // the off-roader's spare
+  g.fillStyle="#fff6c8";g.fillRect(L/2-1.5,-Wd/2+1,1.5,2.2);g.fillRect(L/2-1.5,Wd/2-3.2,1.5,2.2);
+  g.fillStyle="#ff3b2f";g.fillRect(-L/2,-Wd/2+1,1.2,2);g.fillRect(-L/2,Wd/2-3,1.2,2);
+  if(mine){g.strokeStyle="#ffffffaa";g.lineWidth=1;g.beginPath();g.roundRect(-L/2-2,-Wd/2-2,L+4,Wd+4,4);g.stroke();}
+  g.restore();
+}
+function drawPed(o,id,mine,now){
+  const jacket=JACKETS[o.flags&7],skin=SKIN[(id>>>3)%SKIN.length],sw=Math.sin(o.step)*2.4;
+  g.save();g.translate(o.x,o.y);g.rotate(o.ang+Math.PI/2);
+  g.fillStyle="#00000044";g.beginPath();g.ellipse(1.5,2,5.5,4,0,0,7);g.fill();
+  g.fillStyle="#2b2d36";g.fillRect(-3,-1+sw,2.2,4);g.fillRect(0.8,-1-sw,2.2,4);                // legs
+  g.fillStyle=jacket;g.beginPath();g.ellipse(0,0,5,3,0,0,7);g.fill();                             // shoulders
+  g.fillStyle=skin;g.beginPath();g.arc(-4.6,-sw*0.6,1.3,0,7);g.arc(4.6,sw*0.6,1.3,0,7);g.fill();  // hands
+  g.fillStyle=skin;g.beginPath();g.arc(0,-0.6,2.4,0,7);g.fill();g.fillStyle="#2a1d14";g.beginPath();g.arc(0,0.2,2.1,0,Math.PI);g.fill();
+  if(mine){g.strokeStyle="#ffffffaa";g.lineWidth=0.8;g.beginPath();g.arc(0,0,7.5,0,7);g.stroke();}
+  g.restore();
+  if(o.flags&8){g.strokeStyle="#7dde6a";g.lineWidth=1;for(let i=0;i<2;i++){const a=now/120+i*3.1;g.beginPath();g.arc(o.x,o.y,9+i*2,a,a+1);g.stroke();}}
+}
+function drawLabels(o,id,name,now,mine){
+  const f=o.flags,mark=(f>>4)&7;
+  g.textAlign="center";g.font="600 5.5px system-ui";
+  g.fillStyle="#000a";g.fillText(name,o.x+0.4,o.y+16.4);g.fillStyle=mine?"#ffcf6b":"#e8e4da";g.fillText(name,o.x,o.y+16);
+  if(mark>=1&&mark<=5){g.font="6px system-ui";g.fillStyle="#ffd23f";g.fillText("★".repeat(mark),o.x,o.y-11);}
+  else if(mark===6){const b=Math.floor(now/150)%2;g.font="bold 7px system-ui";g.fillStyle=b?"#ff3b3b":"#4d7dff";g.fillText("BUSTED",o.x,o.y-11);}
+  else if(mark===7){g.font="bold 10px system-ui";g.fillStyle="#7dde6a";g.fillText("$",o.x,o.y-12+Math.sin(now/120)*1.5);}
+  if(o.bubble&&now<o.bubbleUntil){g.font="5.5px system-ui";const w=g.measureText(o.bubble).width+8,by=o.y-(mark?24:16);
+    g.fillStyle="#ffffffeb";g.beginPath();g.roundRect(o.x-w/2,by-8,w,11,3);g.fill();g.fillStyle="#15171c";g.fillText(o.bubble,o.x,by);}
+}
+// the lights of the city at night : a dark layer with holes cut in it ( street lamps , headlights , the job , windows )
+function drawNight(night,now,s){
+  if(night<0.03)return;
+  const lw=lightCv.width,lh=lightCv.height,k=s/dpr/2;  // world -> light canvas
+  lg.globalCompositeOperation="source-over";lg.fillStyle=`rgba(8,12,30,${0.72*night})`;lg.fillRect(0,0,lw,lh);
+  lg.globalCompositeOperation="destination-out";
+  const cut=(x,y,r,a)=>{const X=(x-view.x0)*k,Y=(y-view.y0)*k,R=r*k;if(X<-R||Y<-R||X>lw+R||Y>lh+R)return;
+    const gr=lg.createRadialGradient(X,Y,0,X,Y,R);gr.addColorStop(0,`rgba(0,0,0,${a})`);gr.addColorStop(1,"rgba(0,0,0,0)");lg.fillStyle=gr;lg.fillRect(X-R,Y-R,2*R,2*R);};
+  if(city){ // street lamps along both kerbs of every arterial , every 150 units
+    for(const [a,w] of city.cols){const xa=a*25-4,xb=(a+w)*25+4;if(xb<view.x0-80||xa>view.x1+80)continue;
+      for(let y=Math.floor(view.y0/150)*150;y<view.y1+150;y+=150){cut(xa,y,70,0.85);cut(xb,y+75,70,0.85);}}
+    for(const [a,w] of city.rows){const ya=a*25-4,yb=(a+w)*25+4;if(yb<view.y0-80||ya>view.y1+80)continue;
+      for(let x=Math.floor(view.x0/150)*150;x<view.x1+150;x+=150){cut(x+75,ya,70,0.85);cut(x,yb,70,0.85);}}
+  }
+  cut(hot.x,hot.y,hot.r*1.1,0.6);
+  const head=(o)=>{if(!(o.flags&0x80))return;cut(o.x+Math.cos(o.ang)*40,o.y+Math.sin(o.ang)*40,45,0.9);};
+  for(const o of others.values())head(o);if(myId){head(me);cut(me.x,me.y,55,0.5);}
+  g.setTransform(1,0,0,1,0,0);g.imageSmoothingEnabled=true;g.drawImage(lightCv,0,0,W*dpr,H*dpr);
+  // warm lamp glow on top , additively
+  g.setTransform(s,0,0,s,W*dpr/2-me.x*s,H*dpr/2-me.y*s);
+  g.globalCompositeOperation="lighter";g.globalAlpha=0.18*night;
+  if(city)for(const [a,w] of city.cols){const xa=a*25-4,xb=(a+w)*25+4;if(xb<view.x0-80||xa>view.x1+80)continue;
+    for(let y=Math.floor(view.y0/150)*150;y<view.y1+150;y+=150){glow(xa,y);glow(xb,y+75);}}
+  if(city)for(const [a,w] of city.rows){const ya=a*25-4,yb=(a+w)*25+4;if(yb<view.y0-80||ya>view.y1+80)continue;
+    for(let x=Math.floor(view.x0/150)*150;x<view.x1+150;x+=150){glow(x+75,ya);glow(x,yb);}}
+  g.globalAlpha=1;g.globalCompositeOperation="source-over";
+  for(const t of solidRects){if(t.k!=="T"||!inView(t))continue;g.fillStyle="#ffd98a";g.globalAlpha=0.55*night;
+    for(let y=t.y0+6;y<t.y1-6;y+=6)for(let x=t.x0+6;x<t.x1-6;x+=6)if(hash(x,y)<0.35)g.fillRect(x,y,2,2);g.globalAlpha=1;}
+}
+function glow(x,y){const gr=g.createRadialGradient(x,y,0,x,y,40);gr.addColorStop(0,"#ffb35a");gr.addColorStop(1,"#ffb35a00");g.fillStyle=gr;g.fillRect(x-40,y-40,80,80);}
+
+function draw(now){
+  for(const [id,o] of others){ease(o);if(now-o.seen>3000)others.delete(id);}
+  ease(me);
+  const s=zoom*dpr,cx=me.x,cy=me.y,night=nightAmount();
+  view={x0:cx-W/zoom/2,y0:cy-H/zoom/2,x1:cx+W/zoom/2,y1:cy+H/zoom/2};
+  g.setTransform(1,0,0,1,0,0);g.fillStyle="#1d2026";g.fillRect(0,0,W*dpr,H*dpr);
+  g.setTransform(s,0,0,s,W*dpr/2-cx*s,H*dpr/2-cy*s);
+  drawCity(now,night);
+  drawJob(now);
+  for(const [x0,y0,x1,y1] of shops){g.fillStyle="#f2c230";g.fillRect(x0,y0,x1-x0,y1-y0);g.strokeStyle="#ff4fb8";g.lineWidth=3;g.strokeRect(x0-2,y0-2,x1-x0+4,y1-y0+4);
+    g.fillStyle="#ff6fd0";g.font="700 7px system-ui";g.textAlign="center";g.fillText("CLEAN SLATE",(x0+x1)/2,(y0+y1)/2+2.5);g.textAlign="left";}
+  for(const [id,o] of others){if(o.flags&0x80)drawCar(o,(o.flags&7)+1,false,now);else drawPed(o,id,false,now);}
+  if(myId){if(me.flags&0x80)drawCar(me,(me.flags&7)+1,true,now);else drawPed(me,myId,true,now);}
+  // the police : a white car , a light bar flashing red and blue
+  for(const [id,o] of cops){if(now-o.seen>600){cops.delete(id);continue;}o.x+=(o.tx-o.x)*0.25;o.y+=(o.ty-o.y)*0.25;
+    const L=24,Wd=11,ph=Math.floor(now/140)%2;g.save();g.translate(o.x,o.y);g.rotate(o.ang);
+    g.fillStyle="#00000055";rr(-L/2+2,-Wd/2+3,L,Wd,3);g.fillStyle="#f0f0ee";rr(-L/2,-Wd/2,L,Wd,3);g.fillStyle="#14171d";g.fillRect(-L*0.3,-Wd/2,L*0.6,Wd);
+    g.fillStyle=ph?"#ff2020":"#3a0909";g.fillRect(-2,-Wd/2+1,3,Wd/2-1);g.fillStyle=ph?"#0c1440":"#2a5cff";g.fillRect(-2,0,3,Wd/2-1);
+    g.fillStyle=(ph?"#ff202022":"#2a5cff22");g.beginPath();g.arc(0,0,34,0,7);g.fill();g.restore();}
+  for(let i=sparks.length-1;i>=0;i--){const p=sparks[i];p.x+=p.vx;p.y+=p.vy;p.vy+=0.06;p.life-=0.02;
+    if(p.life<=0){sparks.splice(i,1);continue;}g.fillStyle=p.c;g.globalAlpha=p.life;g.fillRect(p.x-1,p.y-1,2,2);g.globalAlpha=1;}
+  drawNight(night,now,s);
+  g.setTransform(s,0,0,s,W*dpr/2-cx*s,H*dpr/2-cy*s);
+  for(const [id,o] of others)drawLabels(o,id,names.get(id)||"",now,false);
+  if(myId)drawLabels(me,myId,names.get(myId)||"",now,true);
+  drawHud(now);
+  if(chased&&now-chased<1600){g.setTransform(dpr,0,0,dpr,0,0);g.font="800 15px system-ui";g.textAlign="center";
+    g.fillStyle=Math.floor(now/250)%2?"#ff3b3b":"#4d7dff";g.fillText("🚨 THE POLICE ARE AFTER YOU · LOSE THEM",W/2,96);g.textAlign="left";}
+  requestAnimationFrame(draw);
+}
+function drawHud(now){
+  g.setTransform(dpr,0,0,dpr,0,0);
+  // the job : where , how far , and an arrow at the edge of the screen while it is out of sight
+  const dx=hot.x-me.x,dy=hot.y-me.y,d=Math.hypot(dx,dy),inJob=d<=hot.r;
+  const where=jobKind?KIND_NAME[jobKind]:"the city";
+  $("jobtxt").innerHTML=inJob?`<b style="color:#7dde6a">ON THE JOB</b> · triple cash · more heat`:`in ${where} · ${Math.round(d).toLocaleString()} units ${compass(dx,dy)}`;
+  if(d>Math.min(W,H)/zoom/2){const a=Math.atan2(dy,dx),r=Math.min(W,H)/2-44,ax=W/2+Math.cos(a)*r,ay=H/2+Math.sin(a)*r;
+    g.save();g.translate(ax,ay);g.rotate(a);g.fillStyle="#ffcf6bdd";g.beginPath();g.moveTo(13,0);g.lineTo(-7,-8);g.lineTo(-7,8);g.fill();g.restore();}
+  // the minimap , or the whole city with M
+  const big=showMap,m=big?Math.min(W,H)-120:160,x=big?(W-m)/2:W-m-14,y=big?(H-m)/2:H-m-50;
+  g.fillStyle="#14171ee6";g.fillRect(x-4,y-4,m+8,m+8);
+  if(mini){g.imageSmoothingEnabled=true;g.drawImage(mini,x,y,m,m);}
+  g.strokeStyle="#3a3f4c";g.lineWidth=1;g.strokeRect(x-4,y-4,m+8,m+8);
+  const sc=m/WORLD;
+  g.fillStyle="#ffcf6b";g.globalAlpha=0.4+0.3*Math.sin(now/250);g.beginPath();g.arc(x+hot.x*sc,y+hot.y*sc,Math.max(4,hot.r*sc),0,7);g.fill();g.globalAlpha=1;
+  g.fillStyle="#fff";g.beginPath();g.arc(x+me.x*sc,y+me.y*sc,big?4:2.5,0,7);g.fill();
+  if(big){g.font="12px system-ui";g.fillStyle="#e8e4da";g.textAlign="left";g.fillText("the city of Out on Parole · M closes",x,y-10);}
+}
+function compass(dx,dy){const a=(Math.atan2(dy,dx)*180/Math.PI+360+22.5)%360;return["E","SE","S","SW","W","NW","N","NE"][Math.floor(a/45)];}
+updateHud();
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

@@ -1,69 +1,233 @@
-# Starfall
+# Out on Parole Online
 
-**A meadow at night, shared by everyone.** You are a wanderer with a lantern. Forage the grass and turn up
-pebbles, fireflies, moonpetals and starshards, and if you are very lucky a comet pearl or a fallen star. Every
-minute the sky opens somewhere new and stars rain into one patch of the meadow: **the starfall**. Follow it,
-find the crowd, talk to them, show off what you found.
+**Day three. You're out, you're broke, and the whole city is out here with you.** The city is the one from
+[Out on Parole](https://github.com/shaydex-codes/outonparole) by shaydex, a small single-player open-world crime
+game in C, now shared by everyone at once. Hustle the streets for loose change, wallets and phones, and if you're very
+lucky a briefcase or a bag of cash. Every hustle draws heat. Save up for wheels at Dale's lot. And every minute,
+when the word goes round about **the job** somewhere in the city, get there.
+
+(The server is still called `starfall`: it began as an open meadow and became this city.)
 
 | | |
 |---|---|
 | **Language** | C11 (gcc 13, `-O3 -march=native -flto`, `-ffp-contract=off`) |
 | **Game transport** | Plain Linux UDP sockets: `recvmmsg`, `sendmmsg` + UDP GSO, one receive thread per port |
 | **Batch kernels** | SIMD: AVX-512 on the official Ice Lake box, AVX2 elsewhere, checked bit for bit against a scalar reference at build time |
-| **HTTP side** | [AmmarServer](https://github.com/AmmarkoV/AmmarServer) in API mode (pinned commit), serving the live **observatory** |
-| **Dependencies** | `build-essential cmake git ca-certificates`, nothing else |
+| **Terrain** | Out on Parole's city as the core terrain map: every house, shop, tower and warehouse is solid, you walk anywhere else, cars keep to the asphalt |
+| **Browser client** | a **3D city in three.js** (`web/index.html`), and the original top-down 2D client (`web/2d.html`) |
+| **Browser transport** | the server's own **WebSocket endpoint** (`src/ws.c`), so browsers play without the bridge; the challenge's bridge works too |
+| **HTTP side** | [AmmarServer](https://github.com/AmmarkoV/AmmarServer) in API mode (pinned commit), serving **the game itself**, the live **observatory** and JSON |
+| **Dependencies** | `build-essential cmake git ca-certificates`, nothing else. `build.sh` fetches AmmarServer, Out on Parole and three.js at pinned versions |
 
 ## How to play
 
-Open the client (served by the challenge's bridge) and type a name, or go to `/?name=YourName` to skip the
-form.
+Run the server and open **http://localhost:8000/** (AmmarServer serves the game on `HTTP_PORT`). Type a name, or go
+to `/?name=YourName` to skip the form. The same page also plays through the challenge's bridge. Browsers without
+WebGL, and anyone who prefers the map view, can use `/2d.html`.
 
 | | |
 |---|---|
-| **WASD / arrows** | wander |
-| **Space** (or F) | forage (the core USE, once a second) |
+| **WASD / arrows** | walk (relative to the camera) |
+| **in a car** | **W** gas, **S** brake then reverse, **A / D** steer, **Space** (or Shift) handbrake, **H** horn, **R** take a run for Dale (again to call it off) |
+| **drag the mouse** | look around · **mouse wheel** camera distance · **V** chase camera / overhead |
+| **Space** (or E) | hustle (the core USE, once a second); in a car Space is the handbrake, E still hustles |
+| **F** | get in your car (on any road) or get out |
+| **B** | Dale's lot: buy a car, number keys pick one |
+| **T** | tip the police off about the nearest player within 150 units who has a star or more (their name tag says so) |
 | **Enter** | say something to everyone within 150 units |
-| **1 – 6** | emote ♥ ! ? ♪ ☺ ✿ over your head |
-| **Mouse wheel** | zoom |
-| **Phones** | thumb stick bottom-left, forage button bottom-right |
+| **M** | the whole city · **N** sound on/off |
+| **Phones** | thumb stick bottom-left (in a car: up is gas, down brakes, sideways steers), drag to look, hustle, car, lot, horn and run buttons bottom-right |
 
-What you find is the core USE outcome: pebble (1), firefly (5), moonpetal (25), starshard (100),
-**comet pearl** (1,000), **fallen star** (10,000), rolled from the published odds in `data/core.json`. Your
-stardust is the running total. A comet pearl or a fallen star makes a star shine over your head for 3 s,
-so everyone nearby sees it, and a fallen star goes out to the whole server in the feed. The leaderboard of
-the ten brightest collections is sent to everyone every 5 s. An arrow at the edge of the screen and the
-minimap always point at the starfall.
+**The hustle** is the core USE. Its outcome is rolled from the published odds in `data/core.json`: loose change (1),
+a wallet (5), a phone (25), a watch (100), **a briefcase** (1,000), **a bag of cash** (10,000). Your **take** is
+the running total of everything you've turned up, and it is the core balance: nothing ever spends it. The same money
+also goes into your **cash**, which is what you spend.
 
-## The observatory (AmmarServer)
+**Heat.** Every hustle draws heat: more for a bigger score, half again inside the job, and double from behind the
+wheel, because a car idling at the kerb gets noticed. Heat cools off by itself, 5 points a second on foot and 20 in a
+car. Every 100 points is a wanted star over your head, so everybody can see who's hot. A hustle that takes you past
+five stars gets you **busted**: you lose a quarter of your cash (never any of your take), and BUSTED flashes over your
+head for three seconds.
 
-The game itself is UDP, and browsers reach it through the WebSocket bridge. Alongside it, the server runs
-AmmarServer in API mode on `HTTP_PORT` (default `PORT + 1000`, so **8000**), with the world seen from the
-outside:
+**The police.** Three stars and the police come after you. A patrol car turns up somewhere 350 to 550 units off,
+on a street. At four stars two come, and at five, three. You can see them coming: sirens, a light bar flashing red and
+blue, red and blue blips on the minimap. While they're after you, your heat doesn't cool, and a panel tells you
+whether they can see you. They see you within 300 units, but only with no building in between. They drive down the
+streets toward where they last saw you, at 96 units/s on asphalt, a little slower than a car flat out, and they slow
+for corners. Over kerbs, pavements and lawns they manage 60. When they get there and you're gone, they search around
+it. If none of them has seen you for 10 seconds, you've **lost them**: your heat drops below three stars and they
+leave you alone for 15 seconds. If one gets within 14 units of you, you're **picked up**. That's busted: a quarter of
+your cash, never your take. So stand still hustling at three stars and they'll have you in five seconds. Run
+through the back yards, or floor it round a corner, and you can lose them. The whole server hears about anyone picked
+up with $250 or more on them.
+
+**Clean Slate.** Eight body shops are spray booths built over side streets around the city, pink on the minimap.
+Drive through one with heat on you and they spray it off, for $50 a star. Any chase ends there, unless a police car
+can see you pull in. In a car your heat cools four times faster anyway, so the shops earn their money in a chase,
+when heat doesn't cool at all. The server finds the booths on the terrain map at start: the nearest straight stretch
+of two-cell street to each of eight points around the city. It sends them to every player on join.
+
+**Tip-offs.** **T** tells the police about the nearest player within 150 units who has a star or more. It puts 150 heat
+on them, which can bring the police, but a tip never gets anyone busted on its own. If the police are already after
+them, it tells the police where they are. If the police pick them up within a minute, you get half of what was taken off
+them, $25 at least. They hear who called it in. One tip every 20 seconds. Bots hustle into stars all the time, so
+there's always bounty to hunt.
+
+**Cars** come from Dale's lot, cash only, and Dale delivers to wherever you are: a Compact ($300), a Hatchback ($450),
+a Sedan ($700), a Wagon ($900), a Pickup ($1,200), a Minivan ($1,500), an SUV ($2,200) or an Off-roader ($3,500).
+These are Out on Parole's own models. A car keeps to the asphalt, it cools your heat four times faster, and everyone
+sees what you drive. It handles like a car (see [Driving](#driving)): it pulls away, coasts, brakes, reverses slowly,
+turns tighter when it's slow, drifts on the handbrake and stops dead against a wall. **H** sounds the horn: everyone
+within 150 units hears it.
+
+**Dale's runs.** In a car, **R** gets you a package from Dale to drop off somewhere 1,200 to 2,800 units away, on a
+street, against the clock: the time it would take flat out along the streets, plus a third, plus ten seconds. A green
+beam over the rooftops, the minimap and an arrow show where it goes. Pull up within 45 units of it in your car
+and Dale pays cash: $40 plus $1 for every 15 units of street, plus $2 for every second left on the clock. A delivery
+draws 40 heat, but it never gets you busted by itself. Late is no pay. Runs pay cash and never touch your take.
+
+**The job** is the core hotspot. Every minute word goes round about a job in another part of the city, and the feed
+tells everyone which part: the suburbs, the shopping strip, the boardwalk, downtown, the docks, the park. Inside its
+200-unit circle, hustles pay **triple cash**. A bag of cash goes out to the whole server in the feed, and so does
+every car that leaves Dale's lot. The ten biggest takes are sent to everyone every 5 s. An arrow at the edge of the
+screen and the minimap always point at the job.
+
+The city has a day and night cycle, the same for everyone (20 minutes a day). At night the street lamps, headlights
+and the job light up the dark.
+
+## The city: Out on Parole as a terrain map
+
+[Out on Parole](https://github.com/shaydex-codes/outonparole) builds its city in `src/world.c` from a few tables: a
+9 × 9 block layout (residential, shops, beach shops, downtown, industrial, a park, the police station, the hospital),
+which of its ten streets each way are avenues, how wide avenues and streets are, and where the outer sidewalks end.
+`build.sh` fetches a pinned commit of it, and `src/citygen.c` reads those tables straight out of `world.c` and lays the
+same city over the challenge's 10,000 × 10,000 world:
+
+- **Arterials:** the ten streets each way, spaced like `world.c`'s `make_grid`. Avenues are 4 cells (100 units)
+  wide and streets 3.
+- **Blocks:** each of the 81 blocks is the kind the layout says. Local streets, 2 cells wide, cut them into lots:
+  4 × 4 lots in residential, shops and downtown, 3 × 3 on the boardwalk, 2 × 2 at the docks, and none in the park or
+  around the police station and the hospital.
+- **Solid buildings:** a house on every residential lot (set to one side of its yard), a shop across the back of
+  every shopping lot (parking in front), a shack on every beach lot, a tower on every downtown lot, a warehouse on
+  every industrial lot, the police station and the hospital: 1,061 buildings, 10.1% of the map. Everything else,
+  yards, parking, plazas, sand and the park, is open on foot, so what the 3D city shows as a wall is a wall.
+
+`terrain.txt` (`docs/CORE.md` → Terrain) is `3` for asphalt (on foot or in a car), `1` for everywhere else you can
+stand, and `0` for a solid building. Its header is `free 1`: walking (layer 0) is free, and a car (layer 1) is
+locked until you buy one, with your own cash, through the `BUY` extension. So `LAYER 1` gets `REJECT(0x04, 16)` off
+the asphalt and `REJECT(0x04, 17)` on it until you own a car, and layers 2 and 3 get `16` everywhere. 34.9% of the
+city is asphalt, so a locked-layer cell is never far from anyone. The job can land anywhere you can stand. A draw
+that lands on a solid building is drawn again, as the core's hotspot path says, and the server ports the reference
+`HotspotPath` and `snap_hotspot` exactly.
+
+`citygen` checks every validity rule of the core before it writes anything: at most 20% blocked, every
+(cell, layer) state connected, no solid 10 × 10 window, and every cell reachable on foot. It fails the build if the
+map would break one. `terrain.txt` and `web/city.json` (the clients' plan of the same city: blocks, streets, solid
+buildings and their kinds) are committed, so the bots and anyone reading the entry can see them. `build.sh` regenerates both from the
+pinned commit and stops if they differ (`REGEN_CITY=1 ./build.sh` rewrites them after the pin moves). It also copies
+Out on Parole's CC0 sound effects into `web/sfx/`. Nothing from Out on Parole is linked into the server.
+
+## The 3D client
+
+`web/index.html` + `web/game3d.js` build the city in three.js from `web/city.json` when the page loads: every solid
+cell is a building (houses with pitched roofs and chimneys, shops with striped awnings over their parking, beach shacks,
+glass towers with setbacks, warehouses, the police station and the hospital), and the rest is kerbs, yards, plazas,
+sand, park, asphalt with lane markings and zebra crossings, trees, palms, umbrellas and about 2,700 street lamps. The
+textures (windows, glass, signs) are drawn on canvases at start, so there are no image files. Static geometry is
+merged into one mesh per material per 1,000 × 1,000 chunk, so the whole city is a few dozen draw calls.
+
+Players are low-poly people in their jacket colours (walking animation, the green ring while hustling) and Out on
+Parole's eight car models, with name tags, wanted stars, BUSTED, HONK! and chat bubbles. Cars have wheels that roll
+and steer and a body that leans out of corners and dips under the brakes. Everybody else's position is the server's,
+interpolated between updates. Your own position is **predicted** (below). The chase camera rises over buildings that
+would hide you, and only then comes closer. Behind the wheel, it swings round behind the car and widens with speed. The 20-minute
+day ends in dusk and a night lit by street lamps, windows, headlights and the job's beam of light, which you can see
+across the city.
+
+**Prediction.** `web/game3d.js` rebuilds the terrain map from `city.json` exactly as `src/citygen.c` writes
+`terrain.txt` (checked: zero cells differ), and runs the core movement rule on it, in f32 like the server
+(`Math.fround` at every step, the same slide rule). It starts from the last TICK_END position and runs every MOVE
+the server hasn't acknowledged yet, each at the tick it is expected to land on. That tick comes from a running
+estimate of how many ticks after sending a move gets applied, learned from TICK_END's `lastMoveSeq`. So your own player
+answers the keys at once, not a round trip later. When the server disagrees, the server wins, and the client eases
+over to it. With `?debug` the page counts how often what it showed was where the server put you. On a LAN it is
+right on about 88% of ticks, and off by 0.5 units on average when it isn't.
+
+### Driving
+
+Every player moves at exactly 100 units a second or not at all: that's the core rule, and the bots check every
+step. So the client keeps a speed of its own for the car, and gets it across as a **throttle made of ordinary
+MOVEs**: forward on some ticks, stopped on the others. Half speed is every other tick. Behind that is a small car model:
+- **Speed.** About a second to 60 km/h and three to flat out (100 units/s, about 62 km/h at this scale). Hard
+  brakes, a slow reverse, and coasting to a stop.
+- **Steering.** It eases in and out, and the steering rate falls with speed. On the handbrake the back steps out.
+- **Hitting things.** The client knows from its own prediction when the coming tick will put the car against a wall.
+  Square on, the car stops dead, with a thud, sparks and camera shake. At a glancing angle it scrapes along the wall.
+
+All of it is client-side and none of it bends the rule: the server only ever sees MOVE directions, and its
+positions stay exact. On top of that: skid marks, tyre smoke, brake and reversing lights, a speedometer, and a
+synthesized engine (WebAudio: a sawtooth through a filter, through four "gears"), tyre squeal, crunch and horn.
+None of it uses sound files.
+
+three.js comes from `build.sh` (release r170, checked by SHA-256) into `web/vendor/` with its MIT licence and a
+gzipped copy. `?view=x,y[,yaw]` looks at a spot of the city without joining, and `&crowd=N` stands N people and cars
+there; they're for screenshots and checking models. `&cops=N` adds N police cars, and `&shops=x0,y0,x1,y1,v` adds a booth. `?demo` plays by itself (`?demo=cops` hustles until the police come first): it buys the Compact, walks to the
+nearest street, gets in, takes a run and drives about, for trying the driving on a machine with no keyboard (start the
+server with `START_CASH=300` or more).
+
+## The WebSocket endpoint
+
+Browsers can't send UDP, so the challenge bridges them: its bridge serves `web/` and turns a WebSocket at `/ws` into
+the UDP transport. This server also speaks that WebSocket itself (`src/ws.c`), on `WS_PORT` (default `PORT + 1001`,
+so **8001**): `ws://host:8001/ws`, binary messages holding the plain frame stream both ways, the same as the
+bridge. The page asks AmmarServer's `/net.json` where the socket is, and falls back to `/ws` on its own host when
+there's no `net.json`, so one page works both ways.
+
+One thread runs an epoll loop: it accepts, does the HTTP upgrade (SHA-1 and base64 are in the file), unmasks what
+clients send, and feeds their frames to the very parser, rate limits and game that UDP clients go through, through
+an inbox of its own. On the way out, the fan-out worker that built a client's tick writes it straight to the socket
+as one WebSocket message (no reliability layer: TCP already orders and delivers), and whatever the kernel won't take
+waits for the ws thread to finish when the socket drains. A client that falls 512 KB behind is dropped, the same as a
+UDP client that stops acking. A malformed core frame closes the socket, as it drops a UDP client.
+
+## AmmarServer: the game, the observatory and the JSON
+
+AmmarServer runs in API mode on `HTTP_PORT` (default `PORT + 1000`, so **8000**):
 
 | | |
 |---|---|
-| `GET /` | a live heat map of where everyone is, the starfall, the leaderboard and the server's own numbers |
-| `GET /world.json` | a 100 × 100 density map, the starfall, the leaderboard |
-| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops |
+| `GET /` and every file in `web/` | the browser client (the 3D city, `2d.html`, `city.json`, three.js, the sounds) |
+| `GET /net.json` | where the game's WebSocket is: `{"ws_port":8001,"ws_path":"/ws"}` |
+| `GET /observatory` | a live heat map of where everyone is, the job, the leaderboard and the server's own numbers |
+| `GET /world.json` | a 100 × 100 density map, the job, the leaderboard |
+| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups |
 | `GET /health` | `ok` |
 
-API mode answers every request from one event loop thread and one C callback (`src/http.c`). The tick thread
+API mode answers every request from one event loop thread and one C callback (`src/http.c`). The files in `web/` are
+listed at start and again (at most once a second) when a request misses, and nothing outside that list is ever
+opened, so no URL can reach outside the folder. They are read from disk per request, so an edited page shows on the
+next reload, and three.js goes out gzipped (170 KB instead of 690 KB) to browsers that accept it. The tick thread
 publishes a snapshot once a second under a mutex that it holds only for a `memcpy`, so watching the
-observatory cannot slow a tick down. If the port can't be bound, the game runs without it.
+observatory cannot slow a tick down. If either port can't be bound, the game runs without it.
 
 ## Architecture
 
 ```
  16 x udp-rx thread (one per port)       tick thread (20 Hz)                     fan-out workers (one per CPU)
  ───────────────────────────────         ─────────────────────────────           ───────────────────────────────
- recvmmsg 64 at a time                   1. move the starfall (seeded path)      take 32 viewers at a time from
+ recvmmsg 64 at a time                   1. move the job (seeded path)           take 32 viewers at a time from
  cookie handshake (SipHash, stateless)   2. drain the inboxes: joins, MOVE,      one atomic counter:
- acks, reliable reordering                  USE, LAYER, chat, emotes, leaves       AOI filter (SIMD) per grid row
- parse frames -> 150-byte events         3. move everyone (SIMD)                   enter / leave diff (stamps)
+ acks, reliable reordering                  USE, LAYER, BUY, chat, leaves          AOI filter (SIMD) per grid row
+ parse frames -> 150-byte events         3. move everyone on the map (SIMD)        enter / leave diff (stamps)
  rate limits, 5 s idle timeout           4. grid: cells (SIMD), counting sort,     INFO / LEAVE / CHAT (reliable)
  ── inbox (mutex, once per pass) ──>        records encoded once, in cell order    STATE (SIMD copies) + TICK_END
                                          5. fan-out ──────────────────────────>    pack 1,400-byte segments
-                                                                                   sendmmsg + UDP_SEGMENT (GSO)
+ ws thread (epoll , WS_PORT)                                                       sendmmsg + UDP_SEGMENT (GSO)
+ upgrade , unmask , same frame parser                                              or, for a WebSocket client ,
+ ── its own inbox ──────────────────>                                              one message straight to its socket
+
+ AmmarServer (one epoll thread , HTTP_PORT) : web/ , /net.json , /observatory , /world.json , /stats.json
 ```
 
 - **No locks between a datagram and its answer**, except the inbox. A session's receive side (acks, reordering,
@@ -89,8 +253,8 @@ observatory cannot slow a tick down. If the port can't be bound, the game runs w
   server notices on the first refusal and sends datagrams one by one from then on.
 - **The tick is a deadline, not a sleep.** `clock_nanosleep(TIMER_ABSTIME)` to the next 50 ms mark, so a slow
   tick doesn't push every later one back.
-- **Spawns are spread over the whole meadow.** Wanderers wake up anywhere, so the crowds that form are made of
-  players who went to the starfall on purpose.
+- **Spawns are spread over the whole city.** Parolees walk out of a halfway house anywhere you can stand, so the
+  crowds that form are made of players who went to the job on purpose.
 
 ## SIMD
 
@@ -98,7 +262,7 @@ Every batched per-player pass is SIMD (`src/simd.h`), built for what `-march=nat
 
 | Kernel | What it does | AVX-512 | AVX2 |
 |---|---|---|---|
-| `simd_move` | everyone's step: `clamp(x + 5·dx, 0, 10000)` | 16 players, masked tail | 8 players |
+| `simd_move_terrain` | everyone's step on the terrain map: `clamp(x + 5·dx)`, then the core's slide rule (the full step, else along x, else along y, else stay) | 16 players: three `vpgatherdd` of the map per step, shifted by each player's layer | 8 players, the same gathers |
 | `simd_cells` | everyone's grid cell: `min(⌊y/25⌋, 399)·400 + min(⌊x/25⌋, 399)` | 16 | 8 |
 | `simd_within` | the AOI filter over a grid row segment: `(x−vx)² + (y−vy)² ≤ 155²`, survivors packed in order | masked loads + `compressstore` | `movemask` + a 256-entry `permutevar8x32` left-pack table |
 | `simd_copy_records` | STATE records into the datagram, one 16-byte load/store each | SSE2 | SSE2 |
@@ -122,6 +286,10 @@ loopback every `sendmmsg` also pays for the receiving side's kernel work.
 | `--mode check` (200 bots, 120 s) | **CONFORMANT**, every core check passed, tick jitter p99 2 ms |
 | `--mode ramp` (2,000 a step) | 2,000 / 4,000 / 6,000 pass, 8,000 fails on tick jitter (p95 52 ms), **6,500 passes** (100% of 4.1 M visibility checks) |
 | `--mode hold --count 6000 --warmup instant` | **PASS**: 100% of 5.3 M visibility checks, 0 wrong of 10.8 M moves |
+| the city map with solid houses and shops (10.1% blocked): `--mode check` | **CONFORMANT**, every core check passed |
+| the same map, `--mode hold --count 6000 --secs 90 --warmup instant` | **PASS**: tick jitter p99 41 ms, 100% of 6.7 M visibility checks, 16.9 KB/player/s |
+| with the police (bots hustle into three stars and get picked up): `--mode check` | **CONFORMANT**, 13 chases, 11 bots picked up |
+| with the police, `--mode hold --count 6000 --secs 90 --warmup instant` | **PASS**: tick jitter p99 40 ms, 100% of 4.1 M visibility checks, up to 51 police cars out, 96 bots picked up; the police take about 1.4 ms of a tick together with the rest of the simulation |
 
 The server logs where its fan-out time goes every 5 s (`cpu scan / pack / send`, summed over the workers).
 At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the kernel's send path dominates.
@@ -131,40 +299,77 @@ At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the ke
 | | |
 |---|---|
 | `src/starfall.h` | the shared constants, the wire writers, sessions, events |
+| `src/terrain.c` | the terrain map: loading `terrain.txt`, and the hotspot's redraw and snap rules |
+| `src/citygen.c` | Out on Parole's `world.c` → `terrain.txt` and `web/city.json`, with the core's map checks (run by `build.sh`) |
+| `terrain.txt` | the core terrain map (the bots load it too) |
+| `web/city.json` | the client's plan of the city |
 | `src/net.c` | the UDP transport: handshake, reliable lane, receive threads, the packer, `sendmmsg` + GSO |
 | `src/game.c` | the world, the tick loop, the grid, the fan-out and its worker pool |
 | `src/simd.h` | the SIMD batch kernels and their scalar references |
 | `src/simd_selftest.c` | the bit-exactness check `build.sh` runs |
-| `src/http.c` | AmmarServer: the observatory |
+| `src/ws.c` | the WebSocket endpoint for browsers |
+| `src/http.c` | AmmarServer: the client's files, `/net.json`, the observatory, the JSON |
 | `src/main.c` | configuration from the environment |
-| `web/index.html` | the browser client (one file, Canvas 2D, no build step) |
+| `web/index.html`, `web/game3d.js` | the 3D client (three.js, no build step) |
+| `web/2d.html` | the top-down 2D client (one file, Canvas 2D) |
+| `web/vendor/`, `web/sfx/` | three.js and the sounds, put there by `build.sh` (not committed) |
 
 ## Running it
 
 ```bash
 sudo ./install.sh                          # build-essential cmake git ca-certificates
-./build.sh                                 # fetches AmmarServer at its pinned commit, builds build/starfall
-HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015, observatory on http://localhost:8000/
+./build.sh                                 # fetches AmmarServer and Out on Parole at pinned commits, builds build/starfall
+HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game on http://localhost:8000/ , ws://localhost:8001/ws
 ```
 
-`run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs) and `HTTP_PORT` (`0` turns the
-observatory off). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
+`run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `HTTP_PORT` (`0` turns AmmarServer
+off), `WS_PORT` (`0` turns the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
+and `START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts
+at 0). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
 checkout instead of the pinned commit; CI and the scoring box set neither.
 
-There is no terrain map: Starfall is an open meadow (every cell layer 0), so `LAYER` to anything but 0 gets
-`REJECT(0x04, 16)`.
+`run.sh` loads `terrain.txt` from this folder (`TERRAIN=/path` loads another, `TERRAIN=open` runs the open map).
+The server refuses to start without a map, so it can never run a different world from the one the bots check.
+`OUTONPAROLE_SRC=/path/to/outonparole` builds the city from a local checkout instead of the pinned commit.
 
 ## Extension messages
 
 | Dir | Op | Name | Payload |
 |---|---|---|---|
 | C→S | `0xA8` | CHAT | `str text` (1–120 bytes, no control characters, one per 2 s) |
-| C→S | `0xA9` | EMOTE | `u8 emote` (1–6, shown for 2 s) |
+| C→S | `0xAA` | BUY | `u8 car` (1–8). `REJECT(0xAA, 1)` no such car, `REJECT(0xAA, 2)` not enough cash |
+| C→S | `0xAB` | HORN | empty. Only in a car, at most twice a second, otherwise ignored |
+| C→S | `0xB0` | TIP | `u32 id`: tip the police off about that player. `REJECT(0xB0, 1)` not within 150 units (or yourself), `2` no stars, `3` one tip per 20 s |
+| C→S | `0xAC` | RUN | `u8` 1 take a run from Dale (or have the current one sent again), 0 call it off. `REJECT(0xAC, 1)` not in a car, or nowhere to send you from here |
 | S→C | `0xA3` | CHAT | `u32 fromId, str text`, to everyone within 150 units of the speaker |
-| S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 outcome`, to everyone: `1` fallen star found, `3` the starfall moved |
+| S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 extra`, to everyone: `1` a bag of cash, `2` a car bought (`extra` = the car), `3` the job moved, `4` someone picked up by the police (`extra` = the cash they lost) |
 | S→C | `0xA5` | BOARD | `u8 n, n × (u32 id, u64 balance, str name)`, to everyone every 5 s and on join |
+| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you |
+| S→C | `0xA7` | RUN | `u8 state, f32 x, f32 y, u32 dueTick, u32 pay` to the player: `state` 0 called off, 1 on (where to, by when, the base pay), 2 delivered (`pay` with the time bonus), 3 too late |
+| S→C | `0xA9` | HORN | `u32 id`, to everyone within 150 units of the car (the driver too) |
+| S→C | `0xAD` | COPS | `u8 n, n × (u16 id, f32 x, f32 y, u8 heading, u8 state)`: the police cars within 450 units, every tick, unreliable, after STATE and before TICK_END. `heading` is 256ths of a turn; `state` 1 chasing, 2 driving off, plus `0x80` when it's after you. Police cars are not players: they never appear in STATE |
+| S→C | `0xB1` | SHOPS | `u8 n, n × (f32 x0, f32 y0, f32 x1, f32 y1, u8 vertical)`: the body shops' booths, once, on join |
+| S→C | `0xB2` | SHOP | `u8 result, u32 cost` to a driver pulling into a booth: `1` resprayed (heat gone, chase over), `2` not enough cash, `3` a police car can see you, `4` no heat to lose |
+| S→C | `0xB3` | TIP | `u8 what, u32 id, u32 amount`: `1` id called the police on you, `2` your tip about id went in, `3` the police picked id up and `amount` is your bounty |
+| S→C | `0xAE` | CHASE | `u8 what, u8 cars, u8 seen, u8 secondsLeft` to the player they're after: `what` 1 after you (every half second; `seen` 1 when one has eyes on you, `secondsLeft` until they give up), 2 you lost them, 3 picked up |
 
-**`flags` byte** (STATE and TICK_END): bits 0–2 lantern colour, bit 3 foraging (for 10 ticks after a USE),
-bits 4–6 the emote showing (`7` = the star of a comet pearl or fallen star).
+**`flags` byte** (STATE and TICK_END): bits 0–2 are the jacket colour on foot, or the car model − 1 when driving.
+Bit 3 is set while hustling (10 ticks after a USE). Bits 4–6 are `0`–`5` wanted stars, `6` busted (3 s) or `7` a
+briefcase or a bag of cash (3 s). Bit 7 is set while driving (layer 1). TICK_END's `layer` byte is 0 on foot and 1 in
+a car.
 
 Bots get exactly what humans get, from the same code path: there is no notion of a bot anywhere in the server.
+Bots never buy a car, so they never leave layer 0, and their hustles still draw heat and get them busted.
+
+## Credits and the Out on Parole dependency
+
+- **[Out on Parole](https://github.com/shaydex-codes/outonparole)** by **shaydex**: the theme, the city plan
+  (`src/world.c`'s block layout, avenues and street widths, read by `src/citygen.c`), the car line-up and the sound
+  effects. Fetched by `build.sh` at commit `0c6b50ffc9a3043a0d8f08d224565d20dbccd294` and never copied into this
+  repository, except `terrain.txt` and `web/city.json`, which `citygen` generates from it. At that commit the Out on
+  Parole repository has no license file: its code is used here with attribution, and its author's terms take
+  precedence.
+- **Sound effects** (`web/sfx/`, copied from Out on Parole's `assets/sfx` at build time): Kenney and OpenGameArt
+  contributors, CC0, as credited in Out on Parole's README.
+- **[AmmarServer](https://github.com/AmmarkoV/AmmarServer)**: the HTTP side.
+- **[three.js](https://threejs.org)** (MIT): the 3D client's renderer, fetched by `build.sh` at release r170.

@@ -107,7 +107,10 @@ struct rx
   uint32_t inboxCount,inboxCap;
 };
 
-static struct rx rxs[MAX_PORTS];
+/* one per UDP port , then the inboxes of other transports ( net_rx_extra ) */
+#define MAX_EXTRA_RX 4
+static struct rx rxs[MAX_PORTS+MAX_EXTRA_RX];
+static _Atomic unsigned int nextra = 0;
 
 static struct event * push_event(struct rx * r,uint8_t type,struct session * s)
 {
@@ -228,12 +231,31 @@ static int deliver(struct rx * r,struct session * s,const uint8_t * body,uint32_
         }
         break;
       }
-      case C_EMOTE :
+      case C_BUY :
       {
         if (plen==1)
         {
-          struct event * e = push_event(r,EV_EMOTE,s);
+          struct event * e = push_event(r,EV_BUY,s);
           e->u8 = pl[0];
+        }
+        break;
+      }
+      case C_HORN : if (plen==0) { push_event(r,EV_HORN,s); } break;
+      case C_RUN :
+      {
+        if (plen==1)
+        {
+          struct event * e = push_event(r,EV_RUN,s);
+          e->u8 = pl[0];
+        }
+        break;
+      }
+      case C_TIP :
+      {
+        if (plen==4)
+        {
+          struct event * e = push_event(r,EV_TIP,s);
+          e->seq = rd_u32(pl);
         }
         break;
       }
@@ -495,7 +517,8 @@ static void * rx_main(void * arg)
 
 void net_drain(struct event ** out,uint32_t * count,uint32_t * cap)
 {
-  for (unsigned int i=0; i<nports; i++)
+  unsigned int n = nports + atomic_load_explicit(&nextra,memory_order_acquire);
+  for (unsigned int i=0; i<n; i++)
   {
     struct rx * r = &rxs[i];
     pthread_mutex_lock(&r->lock);
@@ -520,6 +543,7 @@ void net_drain(struct event ** out,uint32_t * count,uint32_t * cap)
 
 void net_free_session(struct session * s)
 {
+  if (s->ws) { ws_conn_free(s->ws); }
   for (uint32_t i=0; i<s->relCount; i++) { free(s->rel[(s->relHead+i) % s->relCap].body); }
   free(s->rel);
   free(s);
@@ -586,6 +610,62 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
   }
   return 1;
 }
+
+/* ------------------------------------------------------------------ other transports ( ws.c )
+ *
+ * A transport with its own thread gets an inbox of its own , drained with the ports' , and opens , feeds and
+ * closes sessions through these. Its sessions go through the very same frame parser , rate limits and game
+ * as UDP ones ; only the send side differs ( tx_client hands them to ws_send ). */
+struct rx * net_rx_extra(void)
+{
+  unsigned int k = atomic_load(&nextra);
+  if (k>=MAX_EXTRA_RX) { return 0; }
+  struct rx * r = &rxs[nports+k];
+  memset(r,0,sizeof(*r));
+  r->idx = nports+k;
+  r->fd = -1;
+  pthread_mutex_init(&r->lock,0);
+  atomic_store_explicit(&nextra,k+1,memory_order_release);
+  return r;
+}
+
+struct session * net_session_open(struct rx * r,struct wsconn * ws,uint32_t id)
+{
+  struct session * s = (struct session *) calloc(1,sizeof(struct session));
+  if (s==0) { return 0; }
+  s->id       = id;
+  s->ws       = ws;
+  s->lastRx   = now_ns();
+  s->recvNext = 1;
+  s->nextSeq  = 1;
+  s->slot     = -1;
+  atomic_store(&s->ackForPeer,1);
+  atomic_store(&s->peerAck,1);
+  push_event(r,EV_OPEN,s);
+  atomic_fetch_add_explicit(&netStats.accepted,1,memory_order_relaxed);
+  return s;
+}
+
+int net_session_frames(struct rx * r,struct session * s,const uint8_t * d,uint32_t n)
+{
+  if (atomic_load_explicit(&s->kill,memory_order_relaxed)) { return 0; }
+  s->lastRx = now_ns();
+  uint32_t tick = atomic_load_explicit(&currentTick,memory_order_relaxed);
+  if (s->rateTick!=tick) { s->rateTick=tick; s->rateMsgs=0; s->rateBytes=0; }
+  s->rateBytes += n;
+  atomic_fetch_add_explicit(&netStats.bytesIn,n,memory_order_relaxed);
+  int ok = deliver(r,s,d,n);
+  return ok && (s->rateMsgs<=MAX_MSGS_TICK) && (s->rateBytes<=MAX_BYTES_TICK);
+}
+
+void net_session_gone(struct rx * r,struct session * s)
+{
+  atomic_store_explicit(&s->kill,1,memory_order_relaxed);
+  push_event(r,EV_CLOSE,s);
+  atomic_fetch_add_explicit(&netStats.closed,1,memory_order_relaxed);
+}
+
+void net_rx_hand_over(struct rx * r) { hand_over(r); }
 
 /* ------------------------------------------------------------------ send side */
 
@@ -903,6 +983,14 @@ static void rel_push(struct session * s,const uint8_t * body,uint32_t len)
 uint32_t tx_client(struct tx * t,struct session * s,const uint8_t * rel,uint32_t relLen,const uint8_t * unrel,uint32_t unrelLen,uint32_t tick)
 {
   if (atomic_load_explicit(&s->kill,memory_order_relaxed)) { return 0; }
+
+  /* a WebSocket client : TCP already orders and delivers , so the frames just go out as one message */
+  if (s->ws)
+  {
+    uint32_t n = ws_send(s,rel,relLen,unrel,unrelLen);
+    t->bytes += n;
+    return n;
+  }
 
   /* let go of what the client has acked */
   uint32_t ack = atomic_load_explicit(&s->peerAck,memory_order_acquire);

@@ -1,13 +1,22 @@
 /*
- * The HTTP side of Starfall : AmmarServer ( https://github.com/AmmarkoV/AmmarServer ) in API mode.
+ * The HTTP side of Out on Parole Online : AmmarServer ( https://github.com/AmmarkoV/AmmarServer ) in API mode.
  *
- * The game itself is UDP ( net.c ) ; browsers reach it through the challenge's WebSocket bridge. What
- * AmmarServer serves , on HTTP_PORT , is the world from the outside :
+ * The game itself is UDP ( net.c ) and WebSocket ( ws.c ). AmmarServer , on HTTP_PORT , serves the game to
+ * browsers and the world from the outside :
  *
- *   GET /              the observatory : a live map of where everyone is , the starfall , the leaderboard
- *   GET /world.json    a 100 x 100 density map of the meadow , the starfall , the leaderboard
+ *   GET /              the browser client ( web/index.html , the 3D city ) and every other file under web/
+ *   GET /net.json      where the game's WebSocket is : the page asks , and connects to WS_PORT ( ws.c ) ;
+ *                      served through the challenge's bridge instead , the page finds no net.json and uses /ws
+ *   GET /observatory   a live map of where everyone is , the job , the leaderboard
+ *   GET /world.json    a 100 x 100 density map of the city , the job , the leaderboard
  *   GET /stats.json    the server's own numbers : tick time , fan-out time , late ticks , bandwidth
  *   GET /health        "ok"
+ *
+ * The files under web/ are listed at start , and again ( at most once a second ) when a request misses ; nothing
+ * outside that list is ever opened , so no path can climb out of it. Each is read from disk on each request ,
+ * so an edited page shows on the next reload. A file bigger than the response buffer , which is sized to the
+ * biggest file at start , is answered 500. A file
+ * with a .gz beside it ( build.sh compresses the big vendored ones ) goes out gzipped to browsers that take it.
  *
  * API mode answers every request from one event loop thread with one C callback , so the whole HTTP side
  * costs one thread that sleeps unless somebody is looking. The tick thread publishes a snapshot once a
@@ -18,6 +27,8 @@
 #include "AmmServerlib.h"
 
 #include <stdio.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 static pthread_mutex_t snapLock = PTHREAD_MUTEX_INITIALIZER;
 static struct world_snapshot published;
@@ -46,14 +57,14 @@ static void WriteDouble(struct AmmServer_APIResponse * res,double v)
 }
 
 static const char observatory[] =
-"<!DOCTYPE html><html><head><meta charset=utf-8><title>Starfall observatory</title>"
+"<!DOCTYPE html><html><head><meta charset=utf-8><title>Out on Parole Online : the observatory</title>"
 "<meta name=viewport content='width=device-width,initial-scale=1'>"
 "<style>body{margin:0;background:#070b1a;color:#cfd8ff;font:14px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:20px;padding:20px}"
 "canvas{background:#0b1430;border:1px solid #243063;image-rendering:pixelated;width:min(90vw,640px);height:min(90vw,640px)}"
 "h1{font-size:20px;margin:0 0 10px;color:#ffe9a8}table{border-collapse:collapse}td{padding:2px 10px 2px 0}"
 ".k{color:#8792c4}.v{font-variant-numeric:tabular-nums}</style></head><body>"
-"<canvas id=c width=100 height=100></canvas><div><h1>&#10022; Starfall observatory</h1>"
-"<table id=s></table><h1 style='margin-top:20px'>Brightest collections</h1><table id=b></table>"
+"<canvas id=c width=100 height=100></canvas><div><h1>Out on Parole Online : the observatory</h1>"
+"<table id=s></table><h1 style='margin-top:20px'>Biggest takes</h1><table id=b></table>"
 "<p class=k>served by AmmarServer , refreshed every second</p></div><script>"
 "const c=document.getElementById('c'),g=c.getContext('2d'),img=g.createImageData(100,100);"
 "const esc=t=>String(t).replace(/[&<>]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));"
@@ -63,10 +74,10 @@ static const char observatory[] =
 "img.data[o]=11+t*244;img.data[o+1]=20+t*200;img.data[o+2]=48+t*120;img.data[o+3]=255;}"
 "g.putImageData(img,0,0);g.strokeStyle='#ffe9a8';g.lineWidth=0.6;g.beginPath();"
 "g.arc(w.hotspot.x/100,w.hotspot.y/100,Math.max(2,w.hotspot.r/100),0,7);g.stroke();"
-"document.getElementById('s').innerHTML=[['tick',s.tick],['wanderers online',s.online],['avg tick (ms)',s.avg_tick_ms],"
+"document.getElementById('s').innerHTML=[['tick',s.tick],['parolees online',s.online],['driving',s.driving],['avg tick (ms)',s.avg_tick_ms],"
 "['worst tick (ms)',s.worst_tick_ms],['avg fan-out (ms)',s.avg_fanout_ms],['late ticks',s.late_ticks],"
-"['out (MB/s)',s.mb_out_per_sec],['bytes/player/s',Math.round(s.bytes_per_player_per_sec)],['forages',s.uses],"
-"['comet pearls',s.legendaries],['fallen stars',s.mythics]].map(r=>'<tr><td class=k>'+r[0]+'</td><td class=v>'+r[1]+'</td></tr>').join('');"
+"['out (MB/s)',s.mb_out_per_sec],['bytes/player/s',Math.round(s.bytes_per_player_per_sec)],['hustles',s.uses],"
+"['briefcases',s.legendaries],['bags of cash',s.mythics],['busted',s.busts],['cars sold',s.cars],['runs delivered',s.runs],['police chases',s.chases],['picked up by the police',s.cop_busts],['police cars out',s.cops],['resprays',s.sprays],['tip-offs',s.tips],['bounties paid',s.bounties]].map(r=>'<tr><td class=k>'+r[0]+'</td><td class=v>'+r[1]+'</td></tr>').join('');"
 "document.getElementById('b').innerHTML=w.board.map((p,i)=>'<tr><td class=k>'+(i+1)+'</td><td>'+esc(p.name)+'</td><td class=v>'+p.balance+'</td></tr>').join('');"
 "}catch(e){}setTimeout(tick,1000)}tick();</script></body></html>";
 
@@ -116,6 +127,16 @@ static void AnswerStats(struct AmmServer_APIResponse * res)
   WriteLiteral(res,",\"uses\":");                   AmmServer_APIResponseWriteInteger(res,(long long) s.uses);
   WriteLiteral(res,",\"legendaries\":");            AmmServer_APIResponseWriteInteger(res,(long long) s.legendaries);
   WriteLiteral(res,",\"mythics\":");                AmmServer_APIResponseWriteInteger(res,(long long) s.mythics);
+  WriteLiteral(res,",\"busts\":");                  AmmServer_APIResponseWriteInteger(res,(long long) s.busts);
+  WriteLiteral(res,",\"cars\":");                   AmmServer_APIResponseWriteInteger(res,(long long) s.cars);
+  WriteLiteral(res,",\"runs\":");                   AmmServer_APIResponseWriteInteger(res,(long long) s.runs);
+  WriteLiteral(res,",\"driving\":");                AmmServer_APIResponseWriteInteger(res,(long long) s.driving);
+  WriteLiteral(res,",\"cops\":");                   AmmServer_APIResponseWriteInteger(res,(long long) s.cops);
+  WriteLiteral(res,",\"chases\":");                 AmmServer_APIResponseWriteInteger(res,(long long) s.chases);
+  WriteLiteral(res,",\"cop_busts\":");              AmmServer_APIResponseWriteInteger(res,(long long) s.copBusts);
+  WriteLiteral(res,",\"sprays\":");                 AmmServer_APIResponseWriteInteger(res,(long long) s.sprays);
+  WriteLiteral(res,",\"tips\":");                   AmmServer_APIResponseWriteInteger(res,(long long) s.tips);
+  WriteLiteral(res,",\"bounties\":");               AmmServer_APIResponseWriteInteger(res,(long long) s.bounties);
   WriteLiteral(res,",\"datagrams_out\":");          AmmServer_APIResponseWriteInteger(res,(long long) atomic_load(&netStats.datagramsOut));
   WriteLiteral(res,",\"datagrams_in\":");           AmmServer_APIResponseWriteInteger(res,(long long) atomic_load(&netStats.datagramsIn));
   WriteLiteral(res,",\"tx_drops\":");               AmmServer_APIResponseWriteInteger(res,(long long) atomic_load(&netStats.txDrops));
@@ -125,12 +146,140 @@ static void AnswerStats(struct AmmServer_APIResponse * res)
   WriteLiteral(res,"}");
 }
 
+/* ------------------------------------------------------------------ the browser client's files ( web/ ) */
+#define WEB_MAX_FILES 256
+struct webfile
+{
+  char url[128];                        /* "/index.html" */
+  char path[512];                       /* on disk */
+  const char * type;
+  int gz;                               /* a .gz of it sits beside it */
+  int cache;                            /* vendored or binary : let the browser keep it a day */
+};
+static struct webfile webFiles[WEB_MAX_FILES];
+static unsigned int webCount = 0;
+static unsigned int wsPortHint = 0;
+static unsigned long webLargest = 0;
+static char webRootPath[512] = "";
+static int64_t lastScan = 0;
+
+static const char * mime_of(const char * name,int * cache)
+{
+  const char * dot = strrchr(name,'.');
+  *cache = 0;
+  if (dot==0) { return "application/octet-stream"; }
+  if (strcmp(dot,".html")==0) { return "text/html; charset=utf-8"; }
+  if ( (strcmp(dot,".js")==0) || (strcmp(dot,".mjs")==0) ) { return "text/javascript; charset=utf-8"; }
+  if (strcmp(dot,".json")==0) { return "application/json"; }
+  if (strcmp(dot,".css")==0)  { return "text/css; charset=utf-8"; }
+  if (strcmp(dot,".txt")==0)  { return "text/plain; charset=utf-8"; }
+  *cache = 1;
+  if (strcmp(dot,".ogg")==0)  { return "audio/ogg"; }
+  if (strcmp(dot,".png")==0)  { return "image/png"; }
+  if (strcmp(dot,".svg")==0)  { return "image/svg+xml"; }
+  if (strcmp(dot,".ico")==0)  { return "image/x-icon"; }
+  return "application/octet-stream";
+}
+
+static void scan_web(const char * dir,const char * url,int depth)
+{
+  DIR * d = opendir(dir);
+  if (d==0) { return; }
+  struct dirent * e;
+  while ( (e=readdir(d))!=0 )
+  {
+    if (e->d_name[0]=='.') { continue; }            /* ., .., and hidden files */
+    char path[512],u[128];
+    if ( (snprintf(path,sizeof(path),"%s/%s",dir,e->d_name)>=(int) sizeof(path)) ||
+         (snprintf(u,sizeof(u),"%s/%s",url,e->d_name)>=(int) sizeof(u)) ) { continue; }
+    struct stat st;
+    if (stat(path,&st)!=0) { continue; }
+    if (S_ISDIR(st.st_mode)) { if (depth<4) { scan_web(path,u,depth+1); } continue; }
+    if (!S_ISREG(st.st_mode)) { continue; }
+    size_t n = strlen(e->d_name);
+    if ( (n>3) && (strcmp(e->d_name+n-3,".gz")==0) ) { continue; }     /* found through the file it compresses */
+    if (webCount==WEB_MAX_FILES) { fprintf(stderr,"starfall: more than %d files under web/ , serving the first ones\n",WEB_MAX_FILES); break; }
+    struct webfile * f = &webFiles[webCount++];
+    snprintf(f->url,sizeof(f->url),"%s",u);
+    snprintf(f->path,sizeof(f->path),"%s",path);
+    f->type = mime_of(e->d_name,&f->cache);
+    if (strstr(u,"/vendor/")!=0) { f->cache = 1; }
+    if ((unsigned long) st.st_size>webLargest) { webLargest = (unsigned long) st.st_size; }
+    char gz[520];
+    struct stat gst;
+    snprintf(gz,sizeof(gz),"%s.gz",path);
+    f->gz = (stat(gz,&gst)==0) && S_ISREG(gst.st_mode);
+  }
+  closedir(d);
+}
+
+static const struct webfile * find_web(const char * url,unsigned int n)
+{
+  for (unsigned int i=0; i<webCount; i++)
+  {
+    if ( (strlen(webFiles[i].url)==n) && (memcmp(webFiles[i].url,url,n)==0) ) { return &webFiles[i]; }
+  }
+  return 0;
+}
+
+/* Read a file straight into the response. 0 when it is gone or too big for the buffer. */
+static int answer_file(struct AmmServer_APIRequest * rqst,struct AmmServer_APIResponse * res,const struct webfile * f)
+{
+  unsigned int ael = 0;
+  const char * ae = AmmServer_APIRequestHeader(rqst,"Accept-Encoding",&ael);
+  int gz = f->gz && ae && (memmem(ae,ael,"gzip",4)!=0);
+  char path[520];
+  snprintf(path,sizeof(path),gz ? "%s.gz" : "%s",f->path);
+  FILE * fp = fopen(path,"rb");
+  if (fp==0) { return 0; }
+  AmmServer_APIResponseReset(res,200,f->type);
+  size_t got = fread(res->body,1,res->maxBodyLength,fp);
+  int whole = feof(fp) || (fgetc(fp)==EOF);
+  fclose(fp);
+  if (!whole) { return 0; }
+  res->bodyLength = (unsigned int) got;
+  if (gz) { res->extraHeaders = f->cache ? "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nCache-Control: max-age=86400\r\n"
+                                         : "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nCache-Control: no-cache\r\n"; }
+  else    { res->extraHeaders = f->cache ? "Cache-Control: max-age=86400\r\n" : "Cache-Control: no-cache\r\n"; }
+  return 1;
+}
+
 static void HandleRequest(struct AmmServer_APIRequest * rqst,struct AmmServer_APIResponse * res)
 {
   /* the observatory is meant to be looked at from anywhere , including a page served by the bridge */
   res->extraHeaders = "Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n";
 
-  if ( AmmServer_APIRequestMatch(rqst,"/") || AmmServer_APIRequestMatch(rqst,"/index.html") )
+  const char * url = rqst->path;
+  unsigned int urlLen = (unsigned int) rqst->pathLength;
+  if ( (urlLen==1) && (url[0]=='/') ) { url = "/index.html"; urlLen = 11; }
+  const struct webfile * wf = find_web(url,urlLen);
+  if ( (wf==0) && webRootPath[0] && (now_ns()-lastScan>1000000000LL) )
+  {
+    /* a file added since : list the folder again , at most once a second */
+    lastScan = now_ns();
+    webCount = 0;
+    scan_web(webRootPath,"",0);
+    wf = find_web(url,urlLen);
+  }
+
+  if (wf!=0)
+  {
+    if (!answer_file(rqst,res,wf))
+    {
+      AmmServer_APIResponseReset(res,500,"application/json");
+      res->extraHeaders = 0;
+      WriteLiteral(res,"{\"error\":\"could not read the file\"}");
+    }
+  }
+  else if (AmmServer_APIRequestMatch(rqst,"/net.json"))
+  {
+    AmmServer_APIResponseReset(res,200,"application/json");
+    res->extraHeaders = "Cache-Control: no-cache\r\n";
+    WriteLiteral(res,"{\"ws_port\":");
+    AmmServer_APIResponseWriteInteger(res,wsPortHint);
+    WriteLiteral(res,",\"ws_path\":\"/ws\"}");
+  }
+  else if ( AmmServer_APIRequestMatch(rqst,"/observatory") || AmmServer_APIRequestMatch(rqst,"/") || AmmServer_APIRequestMatch(rqst,"/index.html") )
   {
     AmmServer_APIResponseReset(res,200,"text/html; charset=utf-8");
     res->extraHeaders = "Cache-Control: no-cache\r\n";
@@ -156,11 +305,17 @@ static void HandleRequest(struct AmmServer_APIRequest * rqst,struct AmmServer_AP
   }
 }
 
-int http_start(unsigned int port)
+int http_start(unsigned int port,unsigned int wsPort,const char * webRoot)
 {
-  /* the density map is the biggest answer : 10,000 numbers of up to 5 digits and their commas */
-  struct AmmServer_Instance * instance = AmmServer_StartAPI("starfall-http","0.0.0.0",port,"/dev/null",(void *) &HandleRequest,128*1024);
+  wsPortHint = wsPort;
+  if (webRoot!=0) { snprintf(webRootPath,sizeof(webRootPath),"%s",webRoot); scan_web(webRoot,"",0); lastScan = now_ns(); }
+  /* the density map is the biggest JSON answer ( 10,000 numbers of up to 5 digits and their commas ) ; the
+   * response buffer is one per server , so it can as well hold the biggest file whole */
+  unsigned long size = 128*1024;
+  if (webLargest+1024>size) { size = webLargest+1024; }
+  struct AmmServer_Instance * instance = AmmServer_StartAPI("starfall-http","0.0.0.0",port,"/dev/null",(void *) &HandleRequest,(unsigned int) size);
   if (instance==0) { return 0; }
-  fprintf(stderr,"starfall: AmmarServer %s serving the observatory on http://0.0.0.0:%u/\n",AmmServer_Version(),port);
+  if (webCount>0) { fprintf(stderr,"starfall: AmmarServer %s serving the game ( %u files from %s ) on http://0.0.0.0:%u/ , the observatory on /observatory\n",AmmServer_Version(),webCount,webRoot,port); }
+  else            { fprintf(stderr,"starfall: AmmarServer %s serving the observatory on http://0.0.0.0:%u/ ( no client files at %s )\n",AmmServer_Version(),port,webRoot ? webRoot : "-"); }
   return 1;
 }

@@ -27,6 +27,8 @@ static int same(const void * a,const void * b,size_t n) { return memcmp(a,b,n)==
 #define N 2000
 static float xs[N],ys[N],dxs[N],dys[N],xs2[N],ys2[N];
 static uint32_t c1[N],c2[N];
+static uint8_t lay[N+16];
+static uint8_t terrain[SIMD_GRID*SIMD_GRID+SIMD_TERRAIN_PAD];
 static uint32_t k1[N+SIMD_SLACK],k2[N+SIMD_SLACK];
 static float d1[N+SIMD_SLACK],d2[N+SIMD_SLACK];
 static uint8_t rec[N][16] __attribute__((aligned(16)));
@@ -38,33 +40,44 @@ int main(void)
   simd_init();
   int fails = 0;
 
-  /* movement : random walkers , some still , some pushed into the world's edges */
-  for (int round=0; round<200; round++)
+  /* movement on a terrain map : a random city of walls ( 0 ) , pavement ( 1 ) and road ( 3 ) , walkers on
+   * layers 0 - 2 ( 2 is allowed nowhere ) , some still , some pushed into walls , corners and the world's edges */
+  for (int i=0; i<SIMD_GRID*SIMD_GRID; i++)
+  {
+    uint32_t r = (uint32_t) (rnd() % 100);
+    terrain[i] = (r<15) ? 0 : (r<60) ? 1 : 3;
+  }
+  for (int i=0; i<SIMD_TERRAIN_PAD; i++) { terrain[SIMD_GRID*SIMD_GRID+i] = (uint8_t) rnd(); }   /* junk past the end must not matter */
+  for (int round=0; round<300; round++)
   {
     uint32_t n = (uint32_t) (rnd() % N) + 1;
     for (uint32_t i=0; i<n; i++)
     {
-      int edge = (int) (rnd() % 8);
-      xs[i] = (edge==0) ? 0.0f : (edge==1) ? SIMD_WORLD : (edge==2) ? frand(9990.0f,10000.0f) : frand(0.0f,SIMD_WORLD);
-      ys[i] = (edge==3) ? 0.0f : (edge==4) ? frand(0.0f,7.0f) : frand(0.0f,SIMD_WORLD);
+      int edge = (int) (rnd() % 10);
+      xs[i] = (edge==0) ? 0.0f : (edge==1) ? SIMD_WORLD : (edge==2) ? frand(9990.0f,10000.0f) : (edge==3) ? (float) (rnd() % 401) * SIMD_CELL : frand(0.0f,SIMD_WORLD);
+      ys[i] = (edge==4) ? 0.0f : (edge==5) ? frand(0.0f,7.0f) : (edge==6) ? nextafterf((float) (rnd() % 400 + 1) * SIMD_CELL,0.0f) : frand(0.0f,SIMD_WORLD);
       float a = frand(0.0f,6.2831853f);
       float dx = cosf(a) , dy = sinf(a);
       float len = sqrtf(dx*dx + dy*dy);
-      int kind = (int) (rnd() % 6);
+      int kind = (int) (rnd() % 7);
       if (kind==0) { dx=0.0f; dy=0.0f; len=1.0f; }
       if (kind==1) { dx=1.0f; dy=0.0f; len=1.0f; }
       if (kind==2) { dx=0.0f; dy=-1.0f; len=1.0f; }
+      if (kind==3) { dx=-0.0f; dy=1.0f; len=1.0f; }
       dxs[i] = dx/len;
       dys[i] = dy/len;
+      uint32_t lr = (uint32_t) (rnd() % 10);
+      lay[i] = (uint8_t) ((lr<6) ? 0 : (lr<9) ? 1 : 2);
     }
     memcpy(xs2,xs,sizeof(float)*n);
     memcpy(ys2,ys,sizeof(float)*n);
-    for (int step=0; step<50; step++)
+    for (int step=0; step<60; step++)
     {
-      simd_move(xs,ys,dxs,dys,n);
-      simd_move_scalar(xs2,ys2,dxs,dys,n);
+      simd_move_terrain(xs,ys,dxs,dys,lay,terrain,n);
+      simd_move_terrain_scalar(xs2,ys2,dxs,dys,lay,terrain,n);
+      if (step==30) { for (uint32_t i=0; i<n; i++) { float t = dxs[i]; dxs[i] = -dys[i]; dys[i] = t; } }   /* turn , to slide along other walls */
     }
-    if ( (!same(xs,xs2,sizeof(float)*n)) || (!same(ys,ys2,sizeof(float)*n)) ) { fprintf(stderr,"simd_move differs ( n=%u )\n",n); fails++; break; }
+    if ( (!same(xs,xs2,sizeof(float)*n)) || (!same(ys,ys2,sizeof(float)*n)) ) { fprintf(stderr,"simd_move_terrain differs ( n=%u )\n",n); fails++; break; }
   }
 
   /* cells : random positions , exact cell edges , and the far edge of the world */

@@ -1,9 +1,17 @@
 /*
- * The world of Starfall , and the tick loop that runs it.
+ * The world of Out on Parole Online , and the tick loop that runs it.
+ *
+ * The city is Out on Parole's ( terrain.c , src/citygen.c ). You are out on parole and broke : hustle the
+ * streets ( the core USE ) for loose change , wallets , phones , watches , briefcases and , once in a long while ,
+ * a bag of cash. What you turn up is your take ( the core balance , never spent ) and the same money goes into
+ * your cash , which you spend on a car. Every hustle draws heat , five stars and one more hustle and you are
+ * busted ( a quarter of your cash gone ) , heat cools off by itself , faster behind the wheel. Every minute the
+ * word goes round about a job somewhere in the city ( the core hotspot ) : hustles there pay triple cash , and
+ * draw half as much heat again.
  *
  * One thread owns the world and runs every tick ( 20 Hz ) :
- *   1. drain   every event the receive threads queued ( joins , moves , USEs , chat , leaves )
- *   2. sim     move everyone exactly 5 units , move the starfall ( the core hotspot ) when its minute is up
+ *   1. drain   every event the receive threads queued ( joins , moves , USEs , layers , buys , chat , leaves )
+ *   2. sim     move everyone exactly 5 units on the terrain map , cool the heat , move the job when its minute is up
  *   3. grid    a counting sort of every player into 25-unit cells , with each player's 13-byte STATE record
  *              encoded once , in cell order , next to their position
  *   4. fan-out every viewer's update , built and sent in parallel by the worker pool ( the tick thread is
@@ -25,10 +33,26 @@
 #include <time.h>
 #include <unistd.h>
 
-/* ------------------------------------------------------------------ USE ( data/core.json ) */
+/* ------------------------------------------------------------------ USE ( data/core.json ) : the hustle */
 #define USE_OUTCOMES 6
 static const uint32_t useWeight[USE_OUTCOMES] = { 600 , 250 , 100 , 40 , 9 , 1 };
 static const uint64_t useReward[USE_OUTCOMES] = { 1 , 5 , 25 , 100 , 1000 , 10000 };
+/* loose change , a wallet , a phone , a watch , a briefcase , a bag of cash : the heat each one draws */
+static const uint32_t useHeat[USE_OUTCOMES]   = { 12 , 16 , 24 , 36 , 80 , 140 };
+
+/* ------------------------------------------------------------------ the heat */
+#define HEAT_STAR       100             /* heat per wanted star                                         */
+#define HEAT_BUST       600             /* past five stars : busted                                     */
+#define HEAT_COOL_FOOT  4               /* on foot , one point of heat cools off every 4 ticks ( 5/s )  */
+#define BUST_MARK_TICKS 60
+#define SCORE_MARK_TICKS 60
+#define JOB_CASH        3               /* hustles inside the job pay triple cash ...                   */
+#define JOB_HEAT_NUM    3               /* ... and draw 3/2 the heat                                    */
+#define JOB_HEAT_DEN    2
+
+/* ------------------------------------------------------------------ cars ( Out on Parole's own models ) */
+/* compact , hatchback , sedan , wagon , pickup , minivan , SUV , off-roader : flags bits 0-2 = model - 1 */
+static const uint32_t carPrice[CAR_MODELS+1] = { 0 , 300 , 450 , 700 , 900 , 1200 , 1500 , 2200 , 3500 };
 
 /* ------------------------------------------------------------------ splitmix64 ( docs/CORE.md ) */
 static inline uint64_t sm_next(uint64_t * s)
@@ -40,7 +64,7 @@ static inline uint64_t sm_next(uint64_t * s)
 }
 static inline double sm_f64(uint64_t * s) { return (double) (sm_next(s) >> 11) * (1.0 / 9007199254740992.0); }
 
-/* ------------------------------------------------------------------ the hotspot : the starfall */
+/* ------------------------------------------------------------------ the hotspot : the job */
 static uint64_t hsRng;
 static uint64_t hsK;
 static double hsX,hsY;
@@ -55,24 +79,37 @@ static double reflect(double v)
   return lo+t;
 }
 
-/* The open map ( no terrain file ) : every cell allows a hotspot layer , so the first draw always stands. */
+/* On the terrain map a draw that lands on a solid building is drawn again , up to 1,000 times , and then the
+ * hotspot goes to the nearest open cell ( docs/CORE.md -> The hotspot path ). */
+#define HOTSPOT_TRIES 1000
+
 static void hotspot_init(uint64_t seed)
 {
   hsRng = seed;
   hsK = 0;
-  double u = sm_f64(&hsRng);
-  double v = sm_f64(&hsRng);
-  hsX = HOTSPOT_MARGIN + ((double) WORLD_SIZE - 2.0*HOTSPOT_MARGIN) * u;
-  hsY = HOTSPOT_MARGIN + ((double) WORLD_SIZE - 2.0*HOTSPOT_MARGIN) * v;
+  for (int t=0; t<HOTSPOT_TRIES; t++)
+  {
+    double u = sm_f64(&hsRng);
+    double v = sm_f64(&hsRng);
+    hsX = HOTSPOT_MARGIN + ((double) WORLD_SIZE - 2.0*HOTSPOT_MARGIN) * u;
+    hsY = HOTSPOT_MARGIN + ((double) WORLD_SIZE - 2.0*HOTSPOT_MARGIN) * v;
+    if (terrain_hot_at(hsX,hsY)) { return; }
+  }
+  terrain_snap_hotspot(&hsX,&hsY);
 }
 
 static void hotspot_advance(void)
 {
-  double a = 2.0 * M_PI * sm_f64(&hsRng);
   double x0 = hsX , y0 = hsY;
-  hsX = reflect(x0 + cos(a)*HOTSPOT_JUMP);
-  hsY = reflect(y0 + sin(a)*HOTSPOT_JUMP);
   hsK++;
+  for (int t=0; t<HOTSPOT_TRIES; t++)
+  {
+    double a = 2.0 * M_PI * sm_f64(&hsRng);
+    hsX = reflect(x0 + cos(a)*HOTSPOT_JUMP);
+    hsY = reflect(y0 + sin(a)*HOTSPOT_JUMP);
+    if (terrain_hot_at(hsX,hsY)) { return; }
+  }
+  terrain_snap_hotspot(&hsX,&hsY);
 }
 
 /* ------------------------------------------------------------------ players , struct-of-arrays */
@@ -87,14 +124,27 @@ struct view
 
 struct player
 {
-  uint64_t balance;                     /* USE's own running total ( never spent ) */
+  uint64_t balance;                     /* USE's own running total , the take ( never spent ) */
+  uint32_t cash;                        /* the money a player spends : what hustles paid , less cars and busts */
+  uint32_t heat;                        /* 0 .. HEAT_BUST */
   uint32_t lastUse;
-  uint32_t foragingUntil;
-  uint32_t emoteUntil;
+  uint32_t hustlingUntil;
+  uint32_t bustedUntil;
+  uint32_t scoreUntil;
   uint32_t chatReady;
   int32_t chatIdx;                      /* this tick's chat line , or -1 */
+  uint32_t hornTick;                    /* the tick of the last horn ( +1 , so 0 is never ) */
+  uint32_t runDue;                      /* a run in progress : deliver by this tick ( 0 = none ) */
+  uint32_t runPay;
+  float runX,runY;
+  uint32_t copCalm;                     /* no police dispatched for this player before this tick */
+  uint32_t tipReady;                    /* may tip the police off again from this tick */
+  uint32_t tipBy,tipById,tipUntil;      /* who tipped the police off about this player , and till when it pays */
+  uint8_t inShop;                       /* inside a body shop last tick */
+  uint8_t chase;                        /* the chase after this player , + 1 ( 0 = none ) */
   uint8_t used;
-  uint8_t emote;
+  uint8_t car;                          /* 0 none , 1 .. CAR_MODELS */
+  uint8_t unlocked;                     /* layers this player has unlocked ( a car unlocks layer 1 ) */
   uint8_t nameLen;
   char name[NAME_MAX_BYTES+1];
 };
@@ -104,6 +154,8 @@ static uint32_t maxSlot = 0;            /* every slot ever used is below this */
 static uint32_t online = 0;
 static uint32_t nextId = 1;
 static uint64_t rng;
+static uint64_t runRng;
+uint32_t gameStartCash = 0;                 /* where Dale's runs go : its own stream , so USE rolls are not shifted */
 
 static uint8_t  alive[MAX_SLOTS];
 static uint32_t ids[MAX_SLOTS];
@@ -128,12 +180,17 @@ static uint32_t chatCount = 0;
 
 static struct buf bcast;                /* this tick's frames for everyone */
 static struct buf boardFrame;           /* the latest leaderboard , for players who join */
+static struct buf shopsFrame;           /* where the body shops are , for players who join */
 
-static uint64_t statUses = 0,statMythics = 0,statLegendaries = 0;
+static uint8_t  layers[MAX_SLOTS+16] __attribute__((aligned(64)));     /* the terrain layer of each slot */
+
+static uint64_t statUses = 0,statMythics = 0,statLegendaries = 0,statBusts = 0,statCars = 0,statRuns = 0;
+static uint32_t statDriving = 0;
 
 /* ------------------------------------------------------------------ the grid */
 #define GF_DUE  1                       /* this player's 5 Hz turn for the far ring */
 #define GF_CHAT 2                       /* said something this tick */
+#define GF_HORN 4                       /* sounded the horn this tick */
 
 static uint32_t cellStart[GRID*GRID+1];
 static uint32_t cellFill[GRID*GRID];
@@ -217,7 +274,7 @@ static void pick_name(struct player * p,const struct event * e,uint32_t id)
   while ( (n>s) && (clean[n-1]==' ') ) { n--; }
   if ( (n==s) || (n-s>NAME_MAX_BYTES) )
   {
-    p->nameLen = (uint8_t) snprintf(p->name,sizeof(p->name),"wanderer%u",id % 100000000u);
+    p->nameLen = (uint8_t) snprintf(p->name,sizeof(p->name),"parolee%u",id % 100000000u);
     return;
   }
   memcpy(p->name,clean+s,n-s);
@@ -246,6 +303,18 @@ static int pending_remove(struct session * s)
   return 0;
 }
 
+static void put_wallet(uint32_t slot,uint8_t why)
+{
+  const struct player * p = &players[slot];
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_WALLET);
+  buf_u32(b,p->cash);
+  buf_u16(b,(uint16_t) p->heat);
+  buf_u8(b,p->car);
+  buf_u8(b,why);
+  frame_end(b,a);
+}
+
 static void add_player(struct session * s,const struct event * e)
 {
   uint32_t slot;
@@ -257,12 +326,19 @@ static void add_player(struct session * s,const struct event * e)
   struct player * p = &players[slot];
   memset(p,0,sizeof(*p));
   p->chatIdx = -1;
+  p->cash = gameStartCash;                          /* 0 , unless START_CASH says otherwise ( for trying the cars ) */
   pick_name(p,e,id);
 
-  /* Wanderers wake up anywhere in the meadow : spawns are spread over the whole map , which keeps the
-   * crowds that do form around the starfall made of players who chose to go there. */
-  float x = (float) (250.0 + sm_f64(&rng) * 9500.0);
-  float y = (float) (250.0 + sm_f64(&rng) * 9500.0);
+  /* Parolees walk out of a halfway house anywhere in the city , on foot : spawns are spread over the whole map ,
+   * which keeps the crowds that do form around the job made of players who chose to go there. Never inside a
+   * solid building : a cell that allows layer 0. */
+  float x = 5000.0f , y = 5000.0f;
+  for (int t=0; t<256; t++)
+  {
+    x = (float) (250.0 + sm_f64(&rng) * 9500.0);
+    y = (float) (250.0 + sm_f64(&rng) * 9500.0);
+    if (terrain_allows(cell_of(y)*GRID+cell_of(x),LAYER_FOOT)) { break; }
+  }
 
   alive[slot]   = 1;
   ids[slot]     = id;
@@ -270,6 +346,7 @@ static void add_player(struct session * s,const struct event * e)
   ys[slot]      = y;
   dxs[slot]     = 0.0f;
   dys[slot]     = 0.0f;
+  layers[slot]  = LAYER_FOOT;
   moveSeq[slot] = 0;
   flags[slot]   = (uint8_t) (id & 7);
   sessOf[slot]  = s;
@@ -290,6 +367,8 @@ static void add_player(struct session * s,const struct event * e)
   frame_end(b,a);
   put_hotspot(b);
   if (boardFrame.len) { buf_bytes(b,boardFrame.p,boardFrame.len); }
+  put_wallet(slot,WALLET_JOIN);
+  if (shopsFrame.len) { buf_bytes(b,shopsFrame.p,shopsFrame.len); }
   online++;
 }
 
@@ -300,6 +379,7 @@ static void remove_player(uint32_t slot)
   ids[slot]    = 0;
   dxs[slot]    = 0.0f;                    /* the SIMD move runs over every slot : an empty one stands still */
   dys[slot]    = 0.0f;
+  layers[slot] = LAYER_FOOT;
   sessOf[slot] = 0;
   views[slot].visCount = 0;
   views[slot].ev.len = 0;
@@ -321,8 +401,9 @@ static void on_move(uint32_t slot,const struct event * e)
   moveSeq[slot] = e->seq;
 }
 
-/* USE : the wanderer forages the grass with their lantern. What they turn up is rolled from the published
- * table , and the balance is the running total of every find ( nothing ever spends it ). */
+/* USE : the hustle. What the parolee turns up is rolled from the published table , and the take ( the core
+ * balance ) is the running total of every find , which nothing ever spends. The same money goes into their cash
+ * ( triple inside the job ) , and the hustle draws heat : past five stars they are busted. */
 static void on_use(uint32_t slot,const struct event * e)
 {
   struct player * p = &players[slot];
@@ -338,7 +419,7 @@ static void on_use(uint32_t slot,const struct event * e)
     if (r<acc) { break; }
   }
   p->balance += useReward[outcome];
-  p->foragingUntil = tick+10;
+  p->hustlingUntil = tick+10;
   statUses++;
 
   struct buf * b = &views[slot].ev;
@@ -348,20 +429,637 @@ static void on_use(uint32_t slot,const struct event * e)
   buf_u64(b,p->balance);
   frame_end(b,a);
 
+  /* the cash and the heat : the game's own rules , none of it touches the take */
+  const double dx = (double) xs[slot] - hsX , dy = (double) ys[slot] - hsY;
+  const int inJob = (dx*dx + dy*dy <= (double) HOTSPOT_RADIUS * (double) HOTSPOT_RADIUS);
+  uint64_t cash = (uint64_t) p->cash + useReward[outcome] * (inJob ? JOB_CASH : 1);
+  p->cash = (cash>0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t) cash;
+  uint32_t heat = useHeat[outcome];
+  if (inJob) { heat = heat * JOB_HEAT_NUM / JOB_HEAT_DEN; }
+  if (layers[slot]==LAYER_CAR) { heat *= 2; }                  /* a car idling at the kerb gets noticed */
+  p->heat += heat;
+
   if (outcome>=4)
   {
-    /* a comet pearl or a fallen star : it lights up over your head for everyone around ... */
-    p->emote = 7;
-    p->emoteUntil = tick+60;
-    if (outcome==5) { statMythics++; put_feed(&bcast,FEED_MYTHIC,slot,(uint16_t) outcome); }   /* ... and a fallen star is news */
+    /* a briefcase or a bag of cash : everyone around sees it ... */
+    p->scoreUntil = tick+SCORE_MARK_TICKS;
+    if (outcome==5) { statMythics++; put_feed(&bcast,FEED_JACKPOT,slot,(uint16_t) outcome); }   /* ... and a bag of cash is news */
     else { statLegendaries++; }
+  }
+
+  if (p->heat>=HEAT_BUST)
+  {
+    p->cash -= p->cash/4;
+    p->heat = 0;
+    p->bustedUntil = tick+BUST_MARK_TICKS;
+    statBusts++;
+    put_wallet(slot,WALLET_BUSTED);
+  } else
+  {
+    put_wallet(slot,WALLET_HUSTLE);
   }
 }
 
-/* The open map : every cell allows layer 0 and nothing else. */
+/* LAYER : on foot ( 0 ) anywhere that is not solid , in a car ( 1 ) on asphalt , and only once you own one.
+ * The map is checked first ( REJECT 16 ) , then the unlock ( REJECT 17 ). */
 static void on_layer(uint32_t slot,const struct event * e)
 {
-  if (e->u8!=0) { reject(slot,C_LAYER,R_LAYER); }
+  const unsigned l = e->u8;
+  const uint32_t cell = cell_of(ys[slot])*GRID + cell_of(xs[slot]);
+  if (!terrain_allows(cell,l)) { reject(slot,C_LAYER,R_LAYER); return; }
+  if (!(((terrainFree | players[slot].unlocked) >> l) & 1u)) { reject(slot,C_LAYER,R_LAYER_LOCKED); return; }
+  layers[slot] = (uint8_t) l;
+}
+
+/* BUY : a car from Dale's lot , delivered wherever you are. Owning one unlocks layer 1 ; buying another swaps it. */
+static void on_buy(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  const unsigned car = e->u8;
+  if ( (car<1) || (car>CAR_MODELS) ) { reject(slot,C_BUY,BUY_NO_SUCH_CAR); return; }
+  if (p->cash<carPrice[car]) { reject(slot,C_BUY,BUY_NO_CASH); return; }
+  p->cash -= carPrice[car];
+  p->car = (uint8_t) car;
+  p->unlocked |= (uint8_t) (1u<<LAYER_CAR);
+  statCars++;
+  put_wallet(slot,WALLET_BUY);
+  put_feed(&bcast,FEED_WHEELS,slot,(uint16_t) car);
+}
+
+/* HORN : everyone within 150 hears it ( build_view ) ; at most twice a second , and only from a car */
+static void on_horn(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  if (layers[slot]!=LAYER_CAR) { return; }
+  if ( p->hornTick && (tick+1-p->hornTick<10) ) { return; }
+  p->hornTick = tick+1;
+}
+
+/* Dale's runs : a package to drop off across the city , against the clock , in a car. The pay is cash ( the
+ * take is never touched ) and grows with the distance and with the time left on the clock. */
+#define RUN_RADIUS      45.0f
+#define RUN_HEAT        40
+
+static void put_run(uint32_t slot,uint8_t state)
+{
+  const struct player * p = &players[slot];
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_RUN);
+  buf_u8(b,state);
+  buf_f32(b,p->runX);
+  buf_f32(b,p->runY);
+  buf_u32(b,p->runDue);
+  buf_u32(b,p->runPay);
+  frame_end(b,a);
+}
+
+static void on_run(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  if (e->u8==0) { if (p->runDue) { p->runDue = 0; put_run(slot,RUN_OFF); } return; }
+  if (layers[slot]!=LAYER_CAR) { reject(slot,C_RUN,RUN_NOT_DRIVING); return; }
+  if (p->runDue) { put_run(slot,RUN_ON); return; }                /* already on one : say where again */
+  /* somewhere 1,200 - 2,800 units off , on a street ( a cell a car can stand on ) */
+  float tx = xs[slot] , ty = ys[slot];
+  for (int t=0; t<64; t++)
+  {
+    double d = 1200.0 + 1600.0*sm_f64(&runRng) , a = 6.283185307179586*sm_f64(&runRng);
+    double x = xs[slot] + cos(a)*d , y = ys[slot] + sin(a)*d;
+    if ( (x<200.0) || (y<200.0) || (x>9800.0) || (y>9800.0) ) { continue; }
+    if (!terrain_allows(cell_of((float) y)*GRID+cell_of((float) x),LAYER_CAR)) { continue; }
+    tx = (float) x; ty = (float) y;
+    break;
+  }
+  const double manhattan = fabs((double) tx-xs[slot]) + fabs((double) ty-ys[slot]);
+  if (manhattan<600.0) { reject(slot,C_RUN,RUN_NOT_DRIVING); return; }   /* nowhere to go from here */
+  p->runX = tx;
+  p->runY = ty;
+  p->runDue = tick + (uint32_t) ((manhattan/STEP)*1.35) + 10*TICK_HZ;
+  p->runPay = 40 + (uint32_t) (manhattan/15.0);
+  put_run(slot,RUN_ON);
+}
+
+/* every tick , for a player on a run : there yet ( in a car ) , or out of time */
+static void check_run(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  const float dx = xs[slot]-p->runX , dy = ys[slot]-p->runY;
+  if ( (layers[slot]==LAYER_CAR) && (dx*dx+dy*dy<=RUN_RADIUS*RUN_RADIUS) )
+  {
+    const uint32_t left = (p->runDue-tick)/TICK_HZ;
+    p->runPay += left*2;                                         /* a bonus for every second to spare */
+    uint64_t cash = (uint64_t) p->cash + p->runPay;
+    p->cash = (cash>0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t) cash;
+    p->heat += RUN_HEAT;
+    if (p->heat>=HEAT_BUST) { p->heat = HEAT_BUST-1; }           /* a delivery never gets you busted on its own */
+    statRuns++;
+    put_run(slot,RUN_DONE);
+    put_wallet(slot,WALLET_RUN);
+    p->runDue = 0;
+  }
+  else if ((int32_t) (tick-p->runDue)>=0)
+  {
+    put_run(slot,RUN_LATE);
+    p->runDue = 0;
+  }
+}
+
+
+/* ------------------------------------------------------------------ the police
+ * Three stars and the city sends patrol cars after you. They are not players ( nothing of the core sees them :
+ * no STATE , no visibility , no movement rule ) , only the game's own messages : S_COPS to everyone near one ,
+ * S_CHASE to the one they're after. They drive down a cost field from where they last saw you ( Dial's algorithm
+ * over the terrain map , asphalt cheaper than kerbs and lawns ) , faster on the street than over a lawn and slower
+ * through corners ; they see you within COP_SEE with no building in between ; if none of them has for
+ * COP_LOSE_TICKS they give up , and then they leave you be for a while. One within COP_BUST_R : busted. While
+ * they're after you , your heat doesn't cool. */
+#define TIP_HEAT        150
+#define TIP_TICKS       (60*TICK_HZ)
+#define TIP_COOLDOWN    (20*TICK_HZ)
+#define TIP_RANGE       150.0f
+#define TIP_MIN_BOUNTY  25
+static void put_tip(uint32_t slot,uint8_t what,uint32_t id,uint32_t amount);
+static uint64_t statBounties = 0;
+#define COP_STARS       3               /* this many stars and they come , one car , two at 4 , three at 5 */
+#define MAX_CHASES      48
+#define MAX_COPS        128
+#define COP_FIELD       48              /* the field covers 97 x 97 cells around where they last saw you */
+#define COP_FW          (2*COP_FIELD+1)
+#define COP_SEE         300.0f
+#define COP_LOSE_TICKS  (10*TICK_HZ)
+#define COP_CALM_TICKS  (15*TICK_HZ)
+#define COP_BUST_R      14.0f
+#define COP_ROAD_STEP   4.8f            /* 96 units/s on asphalt : a car flat out pulls away , slowly */
+#define COP_KERB_STEP   3.0f            /* 60 over kerbs , pavement and lawns : on foot you can lose them */
+#define COP_TURN        0.32f           /* radians a tick */
+#define COP_VIEW        450.0f          /* players get the police cars this near */
+#define COP_LEAVE_TICKS (3*TICK_HZ)
+
+struct chase
+{
+  uint32_t slot,id;
+  float lx,ly;                          /* where they last saw the player , or where they're looking now */
+  uint32_t lastSeen,fieldTick,searchTick;
+  int ox,oy,fcx,fcy;                    /* the field's corner , and the cell it leads to */
+  uint8_t used,cops,seen;
+  uint16_t dist[COP_FW*COP_FW];
+};
+struct cop { float x,y,h; uint32_t chase,leaveTick; uint16_t id; uint8_t state; };
+static struct chase chases[MAX_CHASES];
+static struct cop cops[MAX_COPS];
+static uint16_t nextCopId = 1;
+static uint64_t copRng;
+static uint64_t statCopBusts = 0 , statChases = 0;
+static uint32_t statCops = 0;
+/* this tick's police cars , packed once for every view */
+static uint32_t copN = 0;
+static float copX[MAX_COPS],copY[MAX_COPS];
+static uint32_t copAfter[MAX_COPS];     /* the slot it is after , or 0xFFFFFFFF */
+static uint8_t copRec[MAX_COPS][12];    /* u16 id , f32 x , f32 y , u8 heading , u8 state */
+
+static inline int walkable(float x,float y) { return terrainCells[cell_of(y)*GRID+cell_of(x)] & 1u; }
+
+/* the cost of getting from every cell around ( lx , ly ) to it : 2 a street cell , 3 any other you can stand on */
+static uint16_t dialQ[4][COP_FW*COP_FW*4];
+static void chase_field(struct chase * c)
+{
+  static const int nb[4][2] = { {1,0} , {-1,0} , {0,1} , {0,-1} };
+  const int tx = (int) cell_of(c->lx) , ty = (int) cell_of(c->ly);
+  c->ox = tx-COP_FIELD; c->oy = ty-COP_FIELD; c->fcx = tx; c->fcy = ty; c->fieldTick = tick;
+  memset(c->dist,0xFF,sizeof(c->dist));
+  uint32_t qn[4] = { 0 , 0 , 0 , 0 };
+  const int t = COP_FIELD*COP_FW+COP_FIELD;
+  c->dist[t] = 0;
+  dialQ[0][qn[0]++] = (uint16_t) t;
+  uint32_t pending = 1;
+  for (uint32_t cur=0; pending>0; cur++)
+  {
+    const uint16_t * q = dialQ[cur&3];
+    for (uint32_t i=0; i<qn[cur&3]; i++)
+    {
+      const int n = q[i];
+      pending--;
+      if (c->dist[n]!=cur) { continue; }                       /* a stale entry : it was reached cheaper */
+      const int lx = n % COP_FW , ly = n / COP_FW;
+      for (int k=0; k<4; k++)
+      {
+        const int mx = lx+nb[k][0] , my = ly+nb[k][1] , gx = c->ox+mx , gy = c->oy+my;
+        if ( (mx<0) || (my<0) || (mx>=COP_FW) || (my>=COP_FW) || (gx<0) || (gy<0) || (gx>=GRID) || (gy>=GRID) ) { continue; }
+        const uint8_t cell = terrainCells[gy*GRID+gx];
+        if (!(cell & 1u)) { continue; }
+        const uint32_t d = cur + ( ((cell>>LAYER_CAR) & 1u) ? 2u : 3u );
+        const int m = my*COP_FW+mx;
+        if (d<c->dist[m]) { c->dist[m] = (uint16_t) d; dialQ[d&3][qn[d&3]++] = (uint16_t) m; pending++; }
+      }
+    }
+    qn[cur&3] = 0;
+  }
+}
+
+/* a clear line from the cop to them : no solid cell in between , within COP_SEE */
+static int cop_sees(float ax,float ay,float bx,float by)
+{
+  const float dx = bx-ax , dy = by-ay , d2 = dx*dx+dy*dy;
+  if (d2>COP_SEE*COP_SEE) { return 0; }
+  const int n = (int) (sqrtf(d2)/10.0f);
+  for (int i=1; i<n; i++)
+  {
+    const float t = (float) i / (float) n;
+    if (!walkable(ax+dx*t,ay+dy*t)) { return 0; }
+  }
+  return 1;
+}
+
+static void put_chase(uint32_t slot,uint8_t what,const struct chase * c)
+{
+  struct buf * b = &views[slot].ev;
+  const uint32_t gone = tick-c->lastSeen;
+  const uint32_t left = (gone>=COP_LOSE_TICKS) ? 0 : (COP_LOSE_TICKS-gone+TICK_HZ-1)/TICK_HZ;
+  uint32_t a = frame_begin(b,S_CHASE);
+  buf_u8(b,what);
+  buf_u8(b,c->cops);
+  buf_u8(b,c->seen);
+  buf_u8(b,(uint8_t) left);
+  frame_end(b,a);
+}
+
+/* the chase is over ( why : CHASE_LOST , CHASE_BUSTED , or 0 to say nothing ) : its cars drive off */
+static void chase_end(uint32_t ci,uint8_t why)
+{
+  struct chase * c = &chases[ci];
+  if ( alive[c->slot] && (ids[c->slot]==c->id) )
+  {
+    struct player * p = &players[c->slot];
+    p->chase = 0;
+    p->copCalm = tick + COP_CALM_TICKS;
+    if ( (why==CHASE_LOST) && (p->heat>=COP_STARS*HEAT_STAR) ) { p->heat = COP_STARS*HEAT_STAR-1; }   /* the heat's off , some */
+    if (why) { put_chase(c->slot,why,c); }
+  }
+  for (uint32_t i=0; i<MAX_COPS; i++)
+  {
+    if ( (cops[i].state==COP_CHASING) && (cops[i].chase==ci) ) { cops[i].state = COP_LEAVING; cops[i].leaveTick = tick; }
+  }
+  c->used = 0;
+}
+
+/* a car , somewhere 350 - 550 units off on a street , headed for them */
+static int cop_spawn(uint32_t ci)
+{
+  struct chase * c = &chases[ci];
+  int k = -1;
+  for (int i=0; i<MAX_COPS; i++) { if (cops[i].state==0) { k=i; break; } }
+  if (k<0) { return 0; }
+  const double px = xs[c->slot] , py = ys[c->slot];
+  for (int t=0; t<48; t++)
+  {
+    const double d = 350.0 + 200.0*sm_f64(&copRng) , a = 2.0*M_PI*sm_f64(&copRng);
+    const float x = (float) (px+cos(a)*d) , y = (float) (py+sin(a)*d);
+    if ( (x<10.0f) || (y<10.0f) || (x>WORLD_SIZE-10.0f) || (y>WORLD_SIZE-10.0f) ) { continue; }
+    if (!terrain_allows(cell_of(y)*GRID+cell_of(x),LAYER_CAR)) { continue; }
+    struct cop * o = &cops[k];
+    o->x = x; o->y = y; o->h = (float) (a>M_PI ? a-M_PI : a+M_PI);
+    o->chase = ci; o->leaveTick = 0; o->state = COP_CHASING;
+    o->id = nextCopId++;
+    if (nextCopId==0) { nextCopId = 1; }
+    c->cops++;
+    return 1;
+  }
+  return 0;
+}
+
+static uint32_t cops_wanted(const struct player * p)
+{
+  uint32_t stars = p->heat / HEAT_STAR;
+  return (stars>=COP_STARS+2) ? 3 : (stars>=COP_STARS+1) ? 2 : 1;
+}
+
+static void cop_bust(uint32_t ci)
+{
+  const uint32_t slot = chases[ci].slot;
+  struct player * p = &players[slot];
+  const uint32_t lost = p->cash/4;
+  p->cash -= lost;
+  p->heat = 0;
+  p->bustedUntil = tick+BUST_MARK_TICKS;
+  statBusts++;
+  statCopBusts++;
+  put_wallet(slot,WALLET_COPS);
+  /* whoever tipped them off gets half of what the police took ( at least TIP_MIN_BOUNTY ) */
+  if ( (tick<p->tipUntil) && alive[p->tipBy] && (ids[p->tipBy]==p->tipById) )
+  {
+    struct player * t = &players[p->tipBy];
+    uint32_t bounty = lost/2;
+    if (bounty<TIP_MIN_BOUNTY) { bounty = TIP_MIN_BOUNTY; }
+    uint64_t cash = (uint64_t) t->cash + bounty;
+    t->cash = (cash>0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t) cash;
+    statBounties++;
+    put_tip(p->tipBy,TIP_BOUNTY,ids[slot],bounty);
+    put_wallet(p->tipBy,WALLET_BOUNTY);
+  }
+  p->tipUntil = 0;
+  if (lost>=250) { put_feed(&bcast,FEED_PICKED_UP,slot,(uint16_t) ((lost>65535u) ? 65535u : lost)); }
+  chase_end(ci,CHASE_BUSTED);
+}
+
+static int heat_desc(const void * a,const void * b)
+{
+  const uint64_t x = *(const uint64_t *) a , y = *(const uint64_t *) b;
+  return (x<y) ? 1 : (x>y) ? -1 : 0;
+}
+
+/* every half second : the hottest players with COP_STARS or more , and nobody after them yet */
+static void cops_dispatch(void)
+{
+  static uint64_t cand[MAX_SLOTS];
+  uint32_t freeCh = 0 , n = 0;
+  for (uint32_t i=0; i<MAX_CHASES; i++) { freeCh += !chases[i].used; }
+  if (freeCh==0) { return; }
+  for (uint32_t s=0; s<maxSlot; s++)
+  {
+    if (!alive[s]) { continue; }
+    const struct player * p = &players[s];
+    if ( (p->heat<COP_STARS*HEAT_STAR) || p->chase || (tick<p->copCalm) || (tick<p->bustedUntil) ) { continue; }
+    cand[n++] = ((uint64_t) p->heat<<32) | s;
+  }
+  if (n>freeCh) { qsort(cand,n,sizeof(uint64_t),heat_desc); n = freeCh; }
+  uint32_t ci = 0;
+  for (uint32_t i=0; i<n; i++)
+  {
+    while (chases[ci].used) { ci++; }
+    const uint32_t s = (uint32_t) cand[i];
+    struct player * p = &players[s];
+    struct chase * c = &chases[ci];
+    c->used = 1; c->slot = s; c->id = ids[s];
+    c->lx = xs[s]; c->ly = ys[s];                               /* somebody called it in : they know where */
+    c->lastSeen = tick; c->searchTick = tick; c->cops = 0; c->seen = 0;
+    const uint32_t want = cops_wanted(p);
+    for (uint32_t k=0; k<want; k++) { cop_spawn(ci); }
+    if (c->cops==0) { c->used = 0; p->copCalm = tick+2*TICK_HZ; continue; }   /* no car free , or no street */
+    chase_field(c);
+    p->chase = (uint8_t) (ci+1);
+    statChases++;
+    put_chase(s,CHASE_ON,c);
+  }
+}
+
+/* steer for ( ax , ay ) : turning takes time , and speed */
+static void cop_drive(struct cop * k,float ax,float ay,float scale)
+{
+  const float want = atan2f(ay-k->y,ax-k->x);
+  float d = want-k->h;
+  while (d> (float) M_PI) { d -= 2.0f*(float) M_PI; }
+  while (d< -(float) M_PI) { d += 2.0f*(float) M_PI; }
+  k->h += (d>COP_TURN) ? COP_TURN : (d<-COP_TURN) ? -COP_TURN : d;
+  if (k->h> (float) M_PI) { k->h -= 2.0f*(float) M_PI; }
+  if (k->h< -(float) M_PI) { k->h += 2.0f*(float) M_PI; }
+  const uint8_t here = terrainCells[cell_of(k->y)*GRID+cell_of(k->x)];
+  float bend = fabsf(d)/1.2f;
+  if (bend>1.0f) { bend = 1.0f; }
+  float step = ( ((here>>LAYER_CAR) & 1u) ? COP_ROAD_STEP : COP_KERB_STEP ) * scale * (1.0f-0.6f*bend);
+  const float dist = sqrtf((ax-k->x)*(ax-k->x)+(ay-k->y)*(ay-k->y));
+  if (step>dist) { step = dist; }
+  float nx = k->x + cosf(k->h)*step , ny = k->y + sinf(k->h)*step;
+  nx = (nx<0.0f) ? 0.0f : (nx>WORLD_SIZE) ? WORLD_SIZE : nx;
+  ny = (ny<0.0f) ? 0.0f : (ny>WORLD_SIZE) ? WORLD_SIZE : ny;
+  if (walkable(nx,ny))           { k->x = nx; k->y = ny; }
+  else if (walkable(nx,k->y))    { k->x = nx; }
+  else if (walkable(k->x,ny))    { k->y = ny; }
+  else                           { k->h = want; }              /* boxed in : face where it's going */
+}
+
+/* two cells down the field from where the cop is , or straight for the target near it ( or off the field ) */
+static void cop_aim(const struct chase * c,const struct cop * k,float tx,float ty,float * ax,float * ay)
+{
+  int cx = (int) cell_of(k->x)-c->ox , cy = (int) cell_of(k->y)-c->oy;
+  *ax = tx; *ay = ty;
+  if ( (cx<0) || (cy<0) || (cx>=COP_FW) || (cy>=COP_FW) ) { return; }
+  uint16_t here = c->dist[cy*COP_FW+cx];
+  if ( (here==0xFFFF) || (here<=4) ) { return; }
+  for (int s=0; s<2; s++)
+  {
+    int bx = cx , by = cy;
+    uint16_t best = here;
+    if ( (cx+1<COP_FW) && (c->dist[cy*COP_FW+cx+1]<best) ) { best = c->dist[cy*COP_FW+cx+1]; bx = cx+1; by = cy; }
+    if ( (cx>0)        && (c->dist[cy*COP_FW+cx-1]<best) ) { best = c->dist[cy*COP_FW+cx-1]; bx = cx-1; by = cy; }
+    if ( (cy+1<COP_FW) && (c->dist[(cy+1)*COP_FW+cx]<best) ) { best = c->dist[(cy+1)*COP_FW+cx]; bx = cx; by = cy+1; }
+    if ( (cy>0)        && (c->dist[(cy-1)*COP_FW+cx]<best) ) { best = c->dist[(cy-1)*COP_FW+cx]; bx = cx; by = cy-1; }
+    if (best==here) { break; }
+    cx = bx; cy = by; here = best;
+  }
+  *ax = ((float) (c->ox+cx) + 0.5f) * CELL;
+  *ay = ((float) (c->oy+cy) + 0.5f) * CELL;
+}
+
+static void cops_tick(void)
+{
+  if (tick%10==0) { cops_dispatch(); }
+  for (uint32_t ci=0; ci<MAX_CHASES; ci++)
+  {
+    struct chase * c = &chases[ci];
+    if (!c->used) { continue; }
+    if ( (!alive[c->slot]) || (ids[c->slot]!=c->id) || (tick<players[c->slot].bustedUntil) ) { chase_end(ci,0); continue; }
+    const float px = xs[c->slot] , py = ys[c->slot];
+    c->seen = 0;
+    for (uint32_t i=0; i<MAX_COPS; i++)
+    {
+      const struct cop * k = &cops[i];
+      if ( (k->state==COP_CHASING) && (k->chase==ci) && cop_sees(k->x,k->y,px,py) ) { c->seen = 1; break; }
+    }
+    if (c->seen) { c->lastSeen = tick; c->lx = px; c->ly = py; }
+    else if (tick-c->lastSeen>=COP_LOSE_TICKS) { chase_end(ci,CHASE_LOST); continue; }
+    if ( (tick%10==5) && (c->cops<cops_wanted(&players[c->slot])) ) { cop_spawn(ci); }      /* more stars , more cars */
+    const int moved = abs((int) cell_of(c->lx)-c->fcx) + abs((int) cell_of(c->ly)-c->fcy);
+    if ( ((moved>1) && (tick-c->fieldTick>=4)) || ((moved>0) && (tick-c->fieldTick>=20)) ) { chase_field(c); }
+    if (tick%10==0) { put_chase(c->slot,CHASE_ON,c); }
+  }
+
+  for (uint32_t i=0; i<MAX_COPS; i++)
+  {
+    struct cop * k = &cops[i];
+    if (k->state==COP_LEAVING)
+    {
+      if (tick-k->leaveTick>=COP_LEAVE_TICKS) { k->state = 0; continue; }
+      cop_drive(k,k->x+cosf(k->h)*60.0f,k->y+sinf(k->h)*60.0f,0.7f);
+      continue;
+    }
+    if (k->state!=COP_CHASING) { continue; }
+    struct chase * c = &chases[k->chase];
+    const float px = xs[c->slot] , py = ys[c->slot];
+    if (c->seen)
+    {
+      const float dx = px-k->x , dy = py-k->y;
+      if (dx*dx+dy*dy<=COP_BUST_R*COP_BUST_R) { cop_bust(k->chase); continue; }
+    } else
+    {
+      /* where they lost you , and still no sign : somewhere near to look next */
+      const float dx = c->lx-k->x , dy = c->ly-k->y;
+      if ( (dx*dx+dy*dy<40.0f*40.0f) && (tick-c->searchTick>=2*TICK_HZ) )
+      {
+        for (int t=0; t<16; t++)
+        {
+          const float sx = c->lx + (float) ((sm_f64(&copRng)-0.5)*300.0) , sy = c->ly + (float) ((sm_f64(&copRng)-0.5)*300.0);
+          if ( (sx>0.0f) && (sy>0.0f) && (sx<WORLD_SIZE) && (sy<WORLD_SIZE) && walkable(sx,sy) ) { c->lx = sx; c->ly = sy; break; }
+        }
+        c->searchTick = tick;
+      }
+    }
+    float ax , ay;
+    cop_aim(c,k,c->seen ? px : c->lx,c->seen ? py : c->ly,&ax,&ay);
+    cop_drive(k,ax,ay,1.0f);
+  }
+
+  copN = 0;
+  for (uint32_t i=0; i<MAX_COPS; i++)
+  {
+    const struct cop * k = &cops[i];
+    if (!k->state) { continue; }
+    copX[copN] = k->x;
+    copY[copN] = k->y;
+    copAfter[copN] = (k->state==COP_CHASING) ? chases[k->chase].slot : 0xFFFFFFFFu;
+    uint8_t * r = copRec[copN];
+    r[0] = (uint8_t) (k->id & 0xFF); r[1] = (uint8_t) (k->id >> 8);
+    memcpy(r+2,&k->x,4);
+    memcpy(r+6,&k->y,4);
+    float h = k->h; if (h<0.0f) { h += 2.0f*(float) M_PI; }
+    r[10] = (uint8_t) ((int) (h*(256.0f/(2.0f*(float) M_PI))) & 0xFF);
+    r[11] = k->state;
+    copN++;
+  }
+  statCops = copN;
+}
+
+/* ------------------------------------------------------------------ Clean Slate : body shops
+ * A spray booth over a few side streets , found on the terrain map itself at start ( the nearest straight stretch
+ * of two-cell street to each of eight points round the city ) and sent to every player on join. Drive through one
+ * with heat on you and it's gone , for SHOP_STAR_PRICE a star , and any chase with it , unless a police car can
+ * see you pull in. */
+#define MAX_SHOPS       8
+#define SHOP_STAR_PRICE 50
+static float shopX0[MAX_SHOPS],shopY0[MAX_SHOPS],shopX1[MAX_SHOPS],shopY1[MAX_SHOPS];
+static uint32_t nShops = 0;
+static uint64_t statSprays = 0 , statTips = 0;
+
+static int car_cell(int c,int r)
+{
+  return (c>=0) && (r>=0) && (c<GRID) && (r<GRID) && ((terrainCells[r*GRID+c]>>LAYER_CAR) & 1u);
+}
+/* ( c , r ) starts a straight two-cell street , 7 cells long , with no asphalt either side */
+static int shop_fits(int c,int r,int vert)
+{
+  for (int k=-3; k<=3; k++)
+  {
+    if (vert) { if ( (!car_cell(c,r+k)) || (!car_cell(c+1,r+k)) || car_cell(c-1,r+k) || car_cell(c+2,r+k) ) { return 0; } }
+    else      { if ( (!car_cell(c+k,r)) || (!car_cell(c+k,r+1)) || car_cell(c+k,r-1) || car_cell(c+k,r+2) ) { return 0; } }
+  }
+  return 1;
+}
+static void shops_init(void)
+{
+  static const float anchor[MAX_SHOPS][2] = { {1800,1800},{5000,1400},{8200,1800},{1400,5000},{8600,5000},{1800,8200},{5000,8600},{8200,8200} };
+  for (int a=0; a<MAX_SHOPS; a++)
+  {
+    const int ac = (int) (anchor[a][0]/CELL) , ar = (int) (anchor[a][1]/CELL);
+    int found = 0;
+    for (int rr=0; (rr<80) && (!found); rr++)
+    {
+      for (int dr=-rr; (dr<=rr) && (!found); dr++)
+      {
+        for (int dc=-rr; (dc<=rr) && (!found); dc++)
+        {
+          if ( (abs(dc)!=rr) && (abs(dr)!=rr) ) { continue; }     /* the ring at rr only */
+          const int c = ac+dc , r = ar+dr;
+          for (int vert=1; (vert>=0) && (!found); vert--)
+          {
+            if (!shop_fits(c,r,vert)) { continue; }
+            shopX0[nShops] = (float) c*CELL;
+            shopY0[nShops] = (float) r*CELL;
+            shopX1[nShops] = (float) (c+(vert ? 2 : 1))*CELL;
+            shopY1[nShops] = (float) (r+(vert ? 1 : 2))*CELL;
+            nShops++;
+            found = 1;
+          }
+        }
+      }
+    }
+  }
+  uint32_t at = frame_begin(&shopsFrame,S_SHOPS);
+  buf_u8(&shopsFrame,(uint8_t) nShops);
+  for (uint32_t i=0; i<nShops; i++)
+  {
+    buf_f32(&shopsFrame,shopX0[i]); buf_f32(&shopsFrame,shopY0[i]); buf_f32(&shopsFrame,shopX1[i]); buf_f32(&shopsFrame,shopY1[i]);
+    buf_u8(&shopsFrame,(uint8_t) ((shopY1[i]-shopY0[i])<(shopX1[i]-shopX0[i])));
+  }
+  frame_end(&shopsFrame,at);
+  fprintf(stderr,"starfall: %u body shops\n",nShops);
+}
+
+static void put_shop(uint32_t slot,uint8_t result,uint32_t cost)
+{
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_SHOP);
+  buf_u8(b,result);
+  buf_u32(b,cost);
+  frame_end(b,a);
+}
+
+/* every tick , for a driver : pulled into a body shop ? ( once each time in ) */
+static void shop_check(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  const float x = xs[slot] , y = ys[slot];
+  int in = 0;
+  for (uint32_t i=0; i<nShops; i++) { if ( (x>=shopX0[i]) && (x<shopX1[i]) && (y>=shopY0[i]) && (y<shopY1[i]) ) { in = 1; break; } }
+  if (!in) { p->inShop = 0; return; }
+  if (p->inShop) { return; }
+  p->inShop = 1;
+  if (p->heat==0) { put_shop(slot,SHOP_CLEAN,0); return; }
+  const uint32_t stars = p->heat/HEAT_STAR , cost = SHOP_STAR_PRICE * (stars>0 ? stars : 1);
+  if ( p->chase && chases[p->chase-1].seen ) { put_shop(slot,SHOP_WATCHED,cost); return; }
+  if (p->cash<cost) { put_shop(slot,SHOP_BROKE,cost); return; }
+  p->cash -= cost;
+  p->heat = 0;
+  p->tipUntil = 0;
+  if (p->chase) { chase_end(p->chase-1,0); }
+  statSprays++;
+  put_shop(slot,SHOP_DONE,cost);
+  put_wallet(slot,WALLET_SPRAY);
+}
+
+/* ------------------------------------------------------------------ tip-offs
+ * Tell the police about somebody near you with a star or more : it puts TIP_HEAT on them ( and if the police are
+ * already after them , tells them where they are ) , and if the police pick them up within TIP_TICKS you get half
+ * of what was taken off them. They hear who it was. */
+static void put_tip(uint32_t slot,uint8_t what,uint32_t id,uint32_t amount)
+{
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_TIP);
+  buf_u8(b,what);
+  buf_u32(b,id);
+  buf_u32(b,amount);
+  frame_end(b,a);
+}
+
+static void on_tip(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  if (tick<p->tipReady) { reject(slot,C_TIP,TIP_TOO_SOON); return; }
+  uint32_t q = 0xFFFFFFFFu;
+  for (uint32_t i=0; i<maxSlot; i++) { if (alive[i] && (ids[i]==e->seq)) { q = i; break; } }
+  if (q==0xFFFFFFFFu) { reject(slot,C_TIP,TIP_NOT_HERE); return; }
+  const float dx = xs[q]-xs[slot] , dy = ys[q]-ys[slot];
+  if ( (q==slot) || (dx*dx+dy*dy>TIP_RANGE*TIP_RANGE) ) { reject(slot,C_TIP,TIP_NOT_HERE); return; }
+  struct player * t = &players[q];
+  if (t->heat<HEAT_STAR) { reject(slot,C_TIP,TIP_CLEAN); return; }
+  p->tipReady = tick+TIP_COOLDOWN;
+  t->heat += TIP_HEAT;
+  if (t->heat>=HEAT_BUST) { t->heat = HEAT_BUST-1; }               /* a tip-off alone never busts anyone */
+  t->tipBy = slot; t->tipById = ids[slot]; t->tipUntil = tick+TIP_TICKS;
+  if (t->chase) { struct chase * c = &chases[t->chase-1]; c->lx = xs[q]; c->ly = ys[q]; c->lastSeen = tick; }
+  else { t->copCalm = 0; }                                          /* and a call cuts any quiet spell short */
+  statTips++;
+  put_tip(q,TIP_SNITCHED,ids[slot],0);
+  put_wallet(q,WALLET_TIPPED);
+  put_tip(slot,TIP_TAKEN,ids[q],0);
 }
 
 static void on_chat(uint32_t slot,const struct event * e)
@@ -378,15 +1076,6 @@ static void on_chat(uint32_t slot,const struct event * e)
   chats[chatCount].slot = slot;
   p->chatIdx = (int32_t) chatCount++;
   p->chatReady = tick+40;
-}
-
-static void on_emote(uint32_t slot,const struct event * e)
-{
-  if ( (e->u8>=1) && (e->u8<=6) )
-  {
-    players[slot].emote = e->u8;
-    players[slot].emoteUntil = tick+40;
-  }
 }
 
 /* ------------------------------------------------------------------ 1. drain */
@@ -424,7 +1113,10 @@ static void drain(void)
           case EV_USE   : on_use((uint32_t) s->slot,e);   break;
           case EV_LAYER : on_layer((uint32_t) s->slot,e); break;
           case EV_CHAT  : on_chat((uint32_t) s->slot,e);  break;
-          case EV_EMOTE : on_emote((uint32_t) s->slot,e); break;
+          case EV_BUY   : on_buy((uint32_t) s->slot,e);   break;
+          case EV_HORN  : on_horn((uint32_t) s->slot);    break;
+          case EV_RUN   : on_run((uint32_t) s->slot,e);   break;
+          case EV_TIP   : on_tip((uint32_t) s->slot,e);   break;
         }
         break;
     }
@@ -470,31 +1162,43 @@ static void update_board(void)
 
 static void simulate(void)
 {
-  /* everyone moves at once : x + 5*dx clamped to the world , 16 ( AVX-512 ) or 8 ( AVX2 ) players a step */
-  simd_move(xs,ys,dxs,dys,maxSlot);
+  /* everyone moves at once on the terrain map ( slide along walls , stop in corners ) , 16 ( AVX-512 ) or 8
+   * ( AVX2 ) players a step */
+  simd_move_terrain(xs,ys,dxs,dys,layers,terrainCells,maxSlot);
+  cops_tick();
+  const int coolFoot = (tick % HEAT_COOL_FOOT)==0;
+  uint32_t driving = 0;
   for (uint32_t s=0; s<maxSlot; s++)
   {
     if (!alive[s]) { continue; }
-    const struct player * p = &players[s];
-    uint8_t f = (uint8_t) (ids[s] & 7);
-    if (tick<p->foragingUntil) { f |= FLAG_FORAGING; }
-    if (tick<p->emoteUntil)    { f |= (uint8_t) ((p->emote & 7) << 4); }
-    flags[s] = f;
+    struct player * p = &players[s];
+    const int car = (layers[s]==LAYER_CAR);
+    driving += (uint32_t) car;
+    if ( (p->heat>0) && (car || coolFoot) && (!p->chase) ) { p->heat--; }  /* 4 times faster in a car , never in a chase */
+    if (p->runDue) { check_run(s); }
+    if (car) { shop_check(s); } else { p->inShop = 0; }
+    uint8_t f = car ? (uint8_t) (FLAG_DRIVING | ((p->car-1) & 7)) : (uint8_t) (ids[s] & 7);
+    if (tick<p->hustlingUntil) { f |= FLAG_HUSTLING; }
+    uint32_t mark = p->heat / HEAT_STAR;                        /* 0 - 5 stars */
+    if (tick<p->scoreUntil)  { mark = MARK_SCORE; }
+    if (tick<p->bustedUntil) { mark = MARK_BUSTED; }
+    flags[s] = (uint8_t) (f | (mark << 4));
   }
+  statDriving = driving;
 
   if (tick % 100==0) { update_board(); }
 }
 
-/* The starfall moves every minute. Before the drain , so a player joining on the very tick it moves is
- * told where it is now , not where it was. */
-static void move_starfall(void)
+/* The job moves every minute. Before the drain , so a player joining on the very tick it moves is told where
+ * it is now , not where it was. */
+static void move_job(void)
 {
   uint64_t k = tick / HOTSPOT_EVERY;
   if (k!=hsK)
   {
     while (hsK<k) { hotspot_advance(); }
     put_hotspot(&bcast);
-    put_feed(&bcast,FEED_STARFALL,0xFFFFFFFFu,0);
+    put_feed(&bcast,FEED_JOB,0xFFFFFFFFu,0);
   }
 }
 
@@ -517,6 +1221,7 @@ static void build_grid(void)
     uint8_t f = 0;
     if (((tick+ids[s]) % FAR_EVERY)==0) { f |= GF_DUE; }
     if (players[s].chatIdx>=0) { f |= GF_CHAT; }
+    if (players[s].hornTick==tick+1) { f |= GF_HORN; }
     gFl[k] = f;
     uint8_t * r = gRec[k];
     wr_u32(r,ids[s]);
@@ -534,6 +1239,7 @@ struct wctx
   uint32_t * sends;                     /* grid indices of the records to send */
   uint32_t * enters;                    /* slots that came into view */
   uint32_t * chatFrom;                  /* slots whose chat line this viewer hears */
+  uint32_t * hornFrom;                  /* ids of the horns this viewer hears */
   uint32_t * candK;                     /* the AOI filter's survivors in one row : grid index ...  */
   float * candD2;                       /* ... and squared distance */
   struct tx * tx;
@@ -554,7 +1260,7 @@ static void build_view(uint32_t v,struct wctx * w)
     uint64_t e = view->vis[i];
     w->stamp[e>>32] = was | (uint32_t) e;
   }
-  uint32_t nSends = 0 , nEnters = 0 , nChat = 0;
+  uint32_t nSends = 0 , nEnters = 0 , nChat = 0 , nHorn = 0;
   view->visNewCount = 0;
 
   const float vx = xs[v] , vy = ys[v];
@@ -587,9 +1293,11 @@ static void build_view(uint32_t v,struct wctx * w)
       if (!seen) { w->enters[nEnters++] = q; w->sends[nSends++] = k; }
       else if ( (d2<=NEAR*NEAR) || (f & GF_DUE) ) { w->sends[nSends++] = k; }
       if ( (f & GF_CHAT) && (d2<=AOI*AOI) ) { w->chatFrom[nChat++] = q; }
+      if ( (f & GF_HORN) && (d2<=AOI*AOI) ) { w->hornFrom[nHorn++] = ids[q]; }
     }
   }
   if (players[v].chatIdx>=0) { w->chatFrom[nChat++] = v; }
+  if (players[v].hornTick==tick+1) { w->hornFrom[nHorn++] = ids[v]; }
 
   struct buf * ev = &view->ev;
   if (bcast.len) { buf_bytes(ev,bcast.p,bcast.len); }
@@ -636,6 +1344,13 @@ static void build_view(uint32_t v,struct wctx * w)
     frame_end(ev,a);
   }
 
+  for (uint32_t i=0; i<nHorn; i++)
+  {
+    uint32_t a = frame_begin(ev,S_HORN);
+    buf_u32(ev,w->hornFrom[i]);
+    frame_end(ev,a);
+  }
+
   /* STATE : the packer cuts it to fit each datagram ; frames here only have to fit a u16 length */
   struct buf * un = &view->unrel;
   for (uint32_t i=0; i<nSends; )
@@ -651,13 +1366,28 @@ static void build_view(uint32_t v,struct wctx * w)
     frame_end(un,a);
     i += n;
   }
+  /* the police cars around this player ( not players : the game's own , so after STATE , before TICK_END ) */
+  if (copN)
+  {
+    uint32_t at = 0 , n = 0;
+    for (uint32_t i=0; i<copN; i++)
+    {
+      const float dx = copX[i]-vx , dy = copY[i]-vy;
+      if (dx*dx+dy*dy>COP_VIEW*COP_VIEW) { continue; }
+      if (n==0) { at = frame_begin(un,S_COPS); buf_u8(un,0); }
+      buf_bytes(un,copRec[i],11);
+      buf_u8(un,(uint8_t) (copRec[i][11] | ((copAfter[i]==v) ? COP_YOURS : 0)));
+      n++;
+    }
+    if (n) { un->p[at+3] = (uint8_t) n; frame_end(un,at); }
+  }
   uint32_t a = frame_begin(un,S_TICK_END);
   buf_u32(un,tick);
   buf_u32(un,moveSeq[v]);
   buf_f32(un,vx);
   buf_f32(un,vy);
   buf_u8(un,flags[v]);
-  buf_u8(un,0);                                               /* layer : the open map has only layer 0 */
+  buf_u8(un,layers[v]);
   frame_end(un,a);
 
   /* this tick's view replaces last tick's */
@@ -776,6 +1506,16 @@ static void publish(double avgTick,double worstTick,double avgFan,uint32_t late,
   s.uses = statUses;
   s.mythics = statMythics;
   s.legendaries = statLegendaries;
+  s.busts = statBusts;
+  s.cars = statCars;
+  s.runs = statRuns;
+  s.driving = statDriving;
+  s.copBusts = statCopBusts;
+  s.chases = statChases;
+  s.cops = statCops;
+  s.sprays = statSprays;
+  s.tips = statTips;
+  s.bounties = statBounties;
   const float cellSize = WORLD_SIZE / DENSITY_GRID;
   for (uint32_t i=0; i<maxSlot; i++)
   {
@@ -809,6 +1549,9 @@ int game_run(uint64_t seed,unsigned int workers)
   hotspot_init(seed);
   simd_init();
   rng = seed ^ ((uint64_t) now_ns() * 0xD1B54A32D192ED03ULL);
+  runRng = rng ^ 0x5DEECE66DULL;
+  copRng = rng ^ 0x9E3779B97F4A7C15ULL;
+  shops_init();
 
   if (workers<1) { workers=1; }
   nWorkers = workers;
@@ -821,10 +1564,11 @@ int game_run(uint64_t seed,unsigned int workers)
     w->sends    = (uint32_t *) malloc(sizeof(uint32_t)*MAX_SLOTS);
     w->enters   = (uint32_t *) malloc(sizeof(uint32_t)*MAX_SLOTS);
     w->chatFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
+    w->hornFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
     w->candK    = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+SIMD_SLACK));
     w->candD2   = (float *) malloc(sizeof(float)*(MAX_SLOTS+SIMD_SLACK));
     w->tx       = tx_new();
-    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->chatFrom) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
+    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->chatFrom) || (!w->hornFrom) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
     if (i>0)
     {
       pthread_t th;
@@ -838,7 +1582,7 @@ int game_run(uint64_t seed,unsigned int workers)
   update_board();
   bcast.len = 0;
 
-  fprintf(stderr,"starfall: world up , hotspot seed %llu , starfall at %.1f,%.1f , %u fan-out threads , %s batch kernels\n",
+  fprintf(stderr,"starfall: the city is up , hotspot seed %llu , the job at %.1f,%.1f , %u fan-out threads , %s batch kernels\n",
           (unsigned long long) seed,hsX,hsY,nWorkers,SIMD_PATH);
 
   struct timespec next;
@@ -853,7 +1597,7 @@ int game_run(uint64_t seed,unsigned int workers)
   {
     int64_t t0 = now_ns();
     atomic_store_explicit(&currentTick,tick,memory_order_relaxed);
-    move_starfall();
+    move_job();
     drain();
     simulate();
     build_grid();

@@ -1,12 +1,17 @@
 /*
  * Starfall's entry point. Configured by environment variables only ( the challenge's run.sh contract ) :
  *
- *   HOTSPOT_SEED   u64 seed of the starfall's path ( the core hotspot ) , default 1
+ *   HOTSPOT_SEED   u64 seed of the job's path ( the core hotspot ) , default 1
+ *   TERRAIN        the terrain map , default terrain.txt ( generated from Out on Parole by build.sh ) ;
+ *                  TERRAIN=open runs the open map instead
  *   PORT           first UDP port , default 7000 ; the game listens on PORT .. PORT+PORTS-1
  *   PORTS          how many UDP ports , default 16
  *   BIND           address to bind , default 0.0.0.0
  *   WORKERS        fan-out threads , the tick thread included , default = online CPUs
- *   HTTP_PORT      AmmarServer's observatory , default PORT+1000 ; 0 turns it off
+ *   HTTP_PORT      AmmarServer : the browser client , the observatory and the JSON , default PORT+1000 ;
+ *                  0 turns it off
+ *   WS_PORT        the WebSocket endpoint browsers play through , default PORT+1001 ; 0 turns it off
+ *   WEB_ROOT       the browser client's files AmmarServer serves , default web
  */
 #include "starfall.h"
 
@@ -35,16 +40,42 @@ int main(void)
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
   unsigned int workers = (unsigned int) env_u64("WORKERS",(cpus>0) ? (unsigned long long) cpus : 4);
   unsigned int httpPort = (unsigned int) env_u64("HTTP_PORT",port+1000);
+  unsigned int wsPort   = (unsigned int) env_u64("WS_PORT",port+1001);
+  gameStartCash = (uint32_t) env_u64("START_CASH",0);   /* cash only : the core balance always starts at 0 */
+  const char * webRoot = getenv("WEB_ROOT");
+  if ( (webRoot==0) || (webRoot[0]==0) ) { webRoot = "web"; }
   const char * bind = getenv("BIND");
   if ( (bind==0) || (bind[0]==0) ) { bind = "0.0.0.0"; }
+
+  /* The terrain map has to be the very one the bots load : no map , or a broken one , and the server refuses to
+   * start rather than run a different world. */
+  const char * terrain = getenv("TERRAIN");
+  if ( (terrain==0) || (terrain[0]==0) ) { terrain = "terrain.txt"; }
+  if (strcmp(terrain,"open")==0) { terrain_open(); fprintf(stderr,"starfall: the open map ( no terrain )\n"); }
+  else
+  {
+    int t = terrain_load(terrain);
+    if (t==0) { fprintf(stderr,"starfall: no terrain map at %s ( build.sh writes it ; TERRAIN=open runs without one )\n",terrain); return 1; }
+    if (t<0) { return 1; }
+    long open = 0 , road = 0;
+    for (int i=0; i<GRID*GRID; i++) { open += (terrainCells[i]!=0); road += (terrainCells[i]>>LAYER_CAR) & 1; }
+    fprintf(stderr,"starfall: terrain %s , %.1f%% open , %.1f%% asphalt , free layers %X , hotspot layers %X\n",
+            terrain,100.0*open/(GRID*GRID),100.0*road/(GRID*GRID),terrainFree,terrainHot);
+  }
 
   if (!net_start(bind,port,ports)) { return 1; }
   fprintf(stderr,"starfall: udp %s:%u-%u , %u receive threads\n",bind,port,port+ports-1,ports);
 
-  /* The observatory is a nice-to-have : the game runs whether or not its port can be bound. */
+  /* Browsers : the WebSocket endpoint and AmmarServer are nice-to-haves , the game runs ( over UDP , and through
+   * the challenge's bridge ) whether or not their ports can be bound. */
+  if (wsPort!=0)
+  {
+    if (ws_start(bind,wsPort,httpPort)) { fprintf(stderr,"starfall: websocket ws://%s:%u/ws\n",bind,wsPort); }
+    else { fprintf(stderr,"starfall: the WebSocket endpoint could not start on port %u , carrying on without it\n",wsPort); wsPort = 0; }
+  }
   if (httpPort!=0)
   {
-    if (!http_start(httpPort)) { fprintf(stderr,"starfall: the observatory could not start on port %u , carrying on without it\n",httpPort); }
+    if (!http_start(httpPort,wsPort,webRoot)) { fprintf(stderr,"starfall: AmmarServer could not start on port %u , carrying on without it\n",httpPort); }
   }
 
   return game_run(seed,workers);

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs as a normal user from inside this folder. Fetches the pinned AmmarServer commit , builds its library ,
-# and links ./build/starfall against it.
+# Runs as a normal user from inside this folder. Fetches the pinned AmmarServer and Out on Parole commits ,
+# turns Out on Parole's city into the terrain map , fetches three.js for the browser client , builds AmmarServer's
+# library , and links ./build/starfall.
 set -euo pipefail
 cd "$(dirname "$0")"
 HERE="$(pwd)"
@@ -32,6 +33,75 @@ else
   git -C "$AMMARSERVER" fetch -q --depth 1 origin "$AMMARSERVER_COMMIT"
   git -C "$AMMARSERVER" -c advice.detachedHead=false checkout -q FETCH_HEAD
 fi
+
+# Out on Parole ( https://github.com/shaydex-codes/outonparole , by shaydex ) , the game this one is themed on ,
+# pinned by commit. Its city ( src/world.c : the block layout , the avenues , the street widths ) becomes the core
+# terrain map and the browser client's city plan , through src/citygen.c , and its CC0 sound effects go to the
+# client. Nothing of it is linked into the server.
+OUTONPAROLE_REPO="https://github.com/shaydex-codes/outonparole.git"
+OUTONPAROLE_COMMIT="0c6b50ffc9a3043a0d8f08d224565d20dbccd294"
+OUTONPAROLE="$BUILD/outonparole"
+
+if [ -n "${OUTONPAROLE_SRC:-}" ]; then
+  echo "== Out on Parole from \$OUTONPAROLE_SRC=$OUTONPAROLE_SRC"
+  rm -rf "$OUTONPAROLE"
+  mkdir -p "$OUTONPAROLE"
+  cp -a "$OUTONPAROLE_SRC/src" "$OUTONPAROLE_SRC/assets" "$OUTONPAROLE_SRC/README.md" "$OUTONPAROLE/"
+  OUTONPAROLE_LABEL="shaydex-codes/outonparole (local checkout)"
+else
+  echo "== Out on Parole @ $OUTONPAROLE_COMMIT"
+  if [ ! -d "$OUTONPAROLE/.git" ]; then
+    rm -rf "$OUTONPAROLE"
+    git init -q "$OUTONPAROLE"
+    git -C "$OUTONPAROLE" remote add origin "$OUTONPAROLE_REPO"
+  fi
+  git -C "$OUTONPAROLE" fetch -q --depth 1 origin "$OUTONPAROLE_COMMIT"
+  git -C "$OUTONPAROLE" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  OUTONPAROLE_LABEL="shaydex-codes/outonparole@$OUTONPAROLE_COMMIT"
+fi
+
+# The city : terrain.txt ( which the bots load too ) and web/city.json are committed , and this checks that the
+# pinned commit still gives exactly them. REGEN_CITY=1 writes them anew instead ( after moving the pin ).
+cc -std=gnu11 -O2 -Wall -Wextra -o "$BUILD/citygen" src/citygen.c -lm
+"$BUILD/citygen" "$OUTONPAROLE/src/world.c" "$BUILD/terrain.txt" "$BUILD/city.json" "$OUTONPAROLE_LABEL"
+mkdir -p web
+for pair in "terrain.txt:terrain.txt" "city.json:web/city.json"; do
+  gen="$BUILD/${pair%%:*}" ; dst="${pair#*:}"
+  if [ ! -f "$dst" ] || [ "${REGEN_CITY:-0}" = 1 ]; then
+    cp "$gen" "$dst"
+    echo "== wrote $dst"
+  elif ! cmp -s "$gen" "$dst"; then
+    echo "build.sh: $dst is not what Out on Parole @ ${OUTONPAROLE_COMMIT} gives ( REGEN_CITY=1 ./build.sh rewrites it )" >&2
+    exit 1
+  fi
+done
+
+# Out on Parole's CC0 sound effects ( Kenney , OpenGameArt : see its README ) for the browser client. The client
+# plays without them if they are missing.
+mkdir -p web/sfx
+for f in cash pickup door ui punch; do
+  if [ -f "$OUTONPAROLE/assets/sfx/$f.ogg" ]; then cp "$OUTONPAROLE/assets/sfx/$f.ogg" "web/sfx/$f.ogg"; fi
+done
+
+# three.js ( MIT , https://github.com/mrdoob/three.js ) for the 3D browser client , pinned by release and checked
+# by hash. r170 is the last release whose module build is one file. It goes to web/vendor/ with its licence and a
+# gzipped copy , which AmmarServer serves to browsers that take gzip ( src/http.c ).
+THREE_TAG="r170"
+THREE_SHA256="08fd7545d13d2c7fb65ab691530a802dafefd638596501854f267d0fb13c39e7"
+mkdir -p web/vendor
+if [ -n "${THREE_JS:-}" ]; then
+  echo "== three.js from \$THREE_JS=$THREE_JS"
+  cp "$THREE_JS" web/vendor/three.module.min.js
+elif ! echo "$THREE_SHA256  web/vendor/three.module.min.js" | sha256sum -c --status 2>/dev/null; then
+  echo "== three.js @ $THREE_TAG"
+  curl -fsSL -o "$BUILD/three.module.min.js" "https://raw.githubusercontent.com/mrdoob/three.js/$THREE_TAG/build/three.module.min.js"
+  curl -fsSL -o "$BUILD/three.LICENSE" "https://raw.githubusercontent.com/mrdoob/three.js/$THREE_TAG/LICENSE"
+  echo "$THREE_SHA256  $BUILD/three.module.min.js" | sha256sum -c --status \
+    || { echo "build.sh: three.js $THREE_TAG does not have the expected hash" >&2; exit 1; }
+  cp "$BUILD/three.module.min.js" web/vendor/three.module.min.js
+  cp "$BUILD/three.LICENSE" web/vendor/three.LICENSE.txt
+fi
+gzip -9 -n -c web/vendor/three.module.min.js > web/vendor/three.module.min.js.gz
 
 # -O3 -march=native : built on the box that runs it. -flto=auto : AmmarServer's archives hold LTO objects , so
 # the final link optimises across both. AmmarServer's CMakeLists sets CMAKE_C_FLAGS itself , so ours go in
@@ -77,7 +147,7 @@ echo "== starfall"
 cc -std=gnu11 $OPT_FLAGS $SIMD_FLAGS -ffp-contract=off -Wall -Wextra -Wno-unused-parameter \
    -I"$AMMARSERVER/src/AmmServerlib" \
    -o "$BUILD/starfall" \
-   src/main.c src/net.c src/game.c src/http.c \
+   src/main.c src/net.c src/ws.c src/game.c src/terrain.c src/http.c \
    "${AMMARSERVER_LIBS[@]}" \
    -lpthread -lrt -lm
 

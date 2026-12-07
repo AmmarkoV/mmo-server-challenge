@@ -1,10 +1,14 @@
 /*
- * Starfall : an MMO server for the MMO Server Challenge, in C, with AmmarServer on the side.
+ * Starfall : an MMO server for the MMO Server Challenge, in C, with AmmarServer on the side. The game it runs
+ * is "Out on Parole Online" : the city of Out on Parole ( https://github.com/shaydex-codes/outonparole , by
+ * shaydex , fetched at a pinned commit by build.sh ) , shared by everyone.
  *
- * Everything the three parts of the server share lives here :
- *   net.c   the UDP transport ( handshake , sessions , the two lanes , sendmmsg + UDP GSO )
- *   game.c  the world , the tick loop , and the fan-out of every player's view
- *   http.c  AmmarServer in API mode : a spectator page and live JSON about the world
+ * Everything the parts of the server share lives here :
+ *   net.c      the UDP transport ( handshake , sessions , the two lanes , sendmmsg + UDP GSO )
+ *   game.c     the world , the tick loop , and the fan-out of every player's view
+ *   terrain.c  the core terrain map : the city's streets and solid buildings
+ *   ws.c       the WebSocket endpoint , for browsers : the same frames as UDP , over TCP
+ *   http.c     AmmarServer in API mode : the browser client's files , a spectator page and live JSON
  *
  * Wire format : docs/PROTOCOL.md and docs/CORE.md of the challenge ( v1 , frozen ). Little-endian everywhere ,
  * which is also what x86-64 and arm64 are , so values are copied with memcpy and never byte-swapped.
@@ -85,23 +89,83 @@
 #define STATE_HDR       9               /* u16 len , u8 op , u32 tick , u16 n */
 #define LEAVE_MAX_IDS   300             /* one LEAVE frame fits a reliable message */
 
-/* ------------------------------------------------------------------ Starfall's extensions ( 0xA0 - 0xFF ) */
+/* ------------------------------------------------------------------ the game's extensions ( 0xA0 - 0xFF ) */
 #define EXT_FIRST       0xA0
 #define C_CHAT          0xA8            /* str text : 1..120 bytes , at most one per 2 s                */
-#define C_EMOTE         0xA9            /* u8 emote : a little picture over your head for 2 s           */
+#define C_BUY           0xAA            /* u8 car ( 1..8 ) : buy it with cash , which unlocks layer 1   */
+#define C_HORN          0xAB            /* ( empty ) : sound your horn , at most twice a second , in a car */
+#define C_RUN           0xAC            /* u8 1 take one of Dale's runs ( in a car ) , 0 call it off      */
+#define C_TIP           0xB0            /* u32 id : tip the police off about a player near you with stars  */
 
 #define S_CHAT          0xA3            /* u32 fromId , str text : to everyone within 150 of the speaker  */
-#define S_FEED          0xA4            /* u8 type , u32 id , str name , u16 outcome : to everyone        */
+#define S_FEED          0xA4            /* u8 type , u32 id , str name , u16 extra : to everyone          */
 #define S_BOARD         0xA5            /* u8 n , n x ( u32 id , u64 balance , str name ) : every 5 s     */
+#define S_WALLET        0xA6            /* u32 cash , u16 heat , u8 car , u8 why : to the player , on change */
+#define S_RUN           0xA7            /* u8 state , f32 x , f32 y , u32 dueTick , u32 pay : to the player   */
+#define S_HORN          0xA9            /* u32 id : to everyone within 150 of a horn                         */
+#define S_COPS          0xAD            /* u8 n , n x ( u16 id , f32 x , f32 y , u8 heading , u8 state ) : police
+                                           cars within COP_VIEW , every tick , unreliable ( before TICK_END ) */
+#define S_CHASE         0xAE            /* u8 what , u8 cops , u8 seen , u8 secondsLeft : to the player chased */
+#define S_SHOPS         0xB1            /* u8 n , n x ( f32 x0 , f32 y0 , f32 x1 , f32 y1 , u8 vertical ) : the
+                                           body shops , once , on join                                     */
+#define S_SHOP          0xB2            /* u8 result , u32 cost : to a driver who pulls into a body shop   */
+#define S_TIP           0xB3            /* u8 what , u32 id , u32 amount : tip-offs and bounties           */
 
-#define FEED_MYTHIC     1
-#define FEED_STARFALL   3               /* the starfall moved : id 0 */
+#define SHOP_DONE       1               /* resprayed : the heat is gone ( and any chase with it )      */
+#define SHOP_BROKE      2               /* not enough cash for it                                      */
+#define SHOP_WATCHED    3               /* not with the police watching                                */
+#define SHOP_CLEAN      4               /* no heat to lose                                             */
+#define TIP_SNITCHED    1               /* S_TIP : somebody ( id ) called the police on you            */
+#define TIP_TAKEN       2               /* your tip about id went in                                   */
+#define TIP_BOUNTY      3               /* the police picked id up : amount is yours                   */
+#define TIP_NOT_HERE    1               /* REJECT( C_TIP , reason ) : nobody by that id near you       */
+#define TIP_CLEAN       2               /* they have no stars : nothing to tell                        */
+#define TIP_TOO_SOON    3               /* one tip every 20 s                                          */
+
+#define CHASE_ON        1               /* S_CHASE : the police are after you ( every half second )    */
+#define CHASE_LOST      2               /* you lost them                                                */
+#define CHASE_BUSTED    3               /* a cop got you                                                */
+#define COP_CHASING     1               /* S_COPS state : after somebody ...                            */
+#define COP_LEAVING     2               /* ... or done , driving off                                    */
+#define COP_YOURS       0x80            /* ... and that somebody is you                                 */
+
+#define RUN_OFF         0               /* S_RUN states : called off ( or none )                       */
+#define RUN_ON          1               /* taken : get to ( x , y ) in a car by dueTick , for pay      */
+#define RUN_DONE        2               /* delivered : pay is in the wallet                            */
+#define RUN_LATE        3               /* the clock ran out                                           */
+#define RUN_NOT_DRIVING 1               /* REJECT( C_RUN , reason ) : runs are taken in a car          */
+
+#define FEED_JACKPOT    1               /* a bag of cash ( the mythic outcome )                      */
+#define FEED_WHEELS     2               /* someone bought a car : extra = the car                     */
+#define FEED_JOB        3               /* the job ( the core hotspot ) moved : id 0                  */
+#define FEED_PICKED_UP  4               /* the police got someone : extra = the cash they lost         */
+
+#define WALLET_JOIN     0
+#define WALLET_HUSTLE   1
+#define WALLET_BUY      2
+#define WALLET_BUSTED   3
+#define WALLET_RUN      4
+#define WALLET_COPS     5               /* busted by the police */
+#define WALLET_SPRAY    6               /* paid a body shop */
+#define WALLET_BOUNTY   7               /* a bounty for a tip-off */
+#define WALLET_TIPPED   8               /* somebody's tip-off put heat on you */
+
+#define BUY_NO_SUCH_CAR 1               /* REJECT( C_BUY , reason ) */
+#define BUY_NO_CASH     2
 
 /* The flags byte of STATE and TICK_END ( the core leaves it to the game ) :
- *   bits 0-2  lantern colour ( chosen from the player's id )
- *   bit  3    foraging right now ( for 10 ticks after a USE )
- *   bits 4-6  emote showing ( 0 = none )                                          */
-#define FLAG_FORAGING   0x08
+ *   bits 0-2  on foot : the jacket colour ( from the player's id ) ; driving : the car ( model - 1 )
+ *   bit  3    hustling right now ( for 10 ticks after a USE )
+ *   bits 4-6  0-5 the heat ( wanted stars ) , 6 just got busted ( 3 s ) , 7 a big score ( 3 s )
+ *   bit  7    driving ( on layer 1 )                                                              */
+#define FLAG_HUSTLING   0x08
+#define FLAG_DRIVING    0x80
+#define MARK_BUSTED     6
+#define MARK_SCORE      7
+
+#define LAYER_FOOT      0
+#define LAYER_CAR       1
+#define CAR_MODELS      8
 
 /* ------------------------------------------------------------------ server limits */
 #define MAX_SLOTS       65536           /* players online at once                                       */
@@ -165,9 +229,11 @@ struct relmsg
  * ( under "tx" ) ; the few things the two sides tell each other are atomics. When the receive thread closes
  * a session it forgets it first and then tells the tick thread , which frees it , so neither side ever
  * holds a pointer to a session the other has freed. */
+struct wsconn;
 struct session
 {
   uint32_t id;                          /* session id in every DATA datagram */
+  struct wsconn * ws;                   /* a WebSocket client ( ws.c ) , 0 for UDP ; set once at open */
   uint16_t sock;                        /* index of the port it talks to     */
   struct sockaddr_in addr;
 
@@ -206,13 +272,16 @@ enum
   EV_USE,
   EV_LAYER,
   EV_CHAT,
-  EV_EMOTE
+  EV_BUY,
+  EV_HORN,
+  EV_RUN,
+  EV_TIP
 };
 
 struct event
 {
   uint8_t type;
-  uint8_t u8;                           /* LAYER's layer , EMOTE's emote , text length */
+  uint8_t u8;                           /* LAYER's layer , BUY's car , text length */
   struct session * s;
   uint32_t seq;
   float dx,dy;
@@ -232,6 +301,23 @@ unsigned int net_ports(void);
 void net_drain(struct event ** out,uint32_t * count,uint32_t * cap);
 void net_free_session(struct session * s);
 
+/* Other transports ( ws.c ) : an inbox of their own , drained with the ports' , and sessions they open , feed
+ * with frame streams and close. net_session_frames returns 0 when the client broke the protocol or its rate
+ * limits , and the transport should then close it. net_session_gone hands the session to the tick thread ,
+ * which frees it ( and its wsconn , through ws_conn_free ) once nothing else can be using it. */
+struct rx;
+struct rx * net_rx_extra(void);
+struct session * net_session_open(struct rx * r,struct wsconn * ws,uint32_t id);
+int  net_session_frames(struct rx * r,struct session * s,const uint8_t * d,uint32_t n);
+void net_session_gone(struct rx * r,struct session * s);
+void net_rx_hand_over(struct rx * r);
+
+/* The WebSocket endpoint ( ws.c ) : ws://host:port/ws carrying the plain frame stream , the same as the
+ * challenge's bridge , so a browser reaches the game without it. */
+int  ws_start(const char * bindAddr,unsigned int port,unsigned int httpPort);
+uint32_t ws_send(struct session * s,const uint8_t * rel,uint32_t relLen,const uint8_t * unrel,uint32_t unrelLen);
+void ws_conn_free(struct wsconn * c);
+
 /* The send side , used by the fan-out : one per worker thread. */
 struct tx;
 struct tx * tx_new(void);
@@ -242,8 +328,19 @@ void tx_flush(struct tx * t);
 uint64_t tx_take_send_ns(struct tx * t);
 uint64_t tx_send_ns(const struct tx * t);
 
+/* ------------------------------------------------------------------ the terrain map ( terrain.c ) */
+#define TERRAIN_PAD 64                  /* spare bytes past the map : the SIMD movement reads 4 at a time */
+extern uint8_t terrainCells[GRID*GRID+TERRAIN_PAD];
+extern uint8_t terrainFree,terrainHot;
+void terrain_open(void);
+int  terrain_load(const char * path);   /* 1 loaded , 0 no such file , -1 a broken file */
+int  terrain_hot_at(double x,double y);
+void terrain_snap_hotspot(double * x,double * y);
+static inline int terrain_allows(uint32_t cell,unsigned layer) { return (layer<4) && ((terrainCells[cell]>>layer) & 1u); }
+
 /* ------------------------------------------------------------------ the world ( game.c ) */
 int game_run(uint64_t seed,unsigned int workers);
+extern uint32_t gameStartCash;   /* the cash a new player starts with : START_CASH , 0 by default */
 
 /* What the HTTP side shows ( http.c ) : the tick thread publishes it once a second. */
 #define DENSITY_GRID 100
@@ -255,7 +352,8 @@ struct world_snapshot
   double avgTickMs,worstTickMs,avgFanoutMs;
   uint32_t lateTicks;
   double mbOutPerSec,bytesPerPlayerPerSec;
-  uint64_t uses,mythics,legendaries;
+  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties;
+  uint32_t driving,cops;
   uint32_t boardCount;
   struct { uint32_t id; uint64_t balance; char name[NAME_MAX_BYTES+1]; } board[BOARD_SIZE];
   uint16_t density[DENSITY_GRID*DENSITY_GRID];
@@ -263,6 +361,6 @@ struct world_snapshot
 void snapshot_publish(const struct world_snapshot * s);
 void snapshot_read(struct world_snapshot * s);
 
-int http_start(unsigned int port);
+int http_start(unsigned int port,unsigned int wsPort,const char * webRoot);
 
 #endif
