@@ -5,8 +5,8 @@
  * browsers and the world from the outside :
  *
  *   GET /              the browser client ( web/index.html , the 3D city ) and every other file under web/
- *   GET /net.json      where the game's WebSocket is : the page asks , and connects to WS_PORT ( ws.c ) ;
- *                      served through the challenge's bridge instead , the page finds no net.json and uses /ws
+ *   GET /ws            the game's WebSocket : AmmarServer answers the upgrade and hands the socket to ws.c
+ *                      ( AmmServer_SetAPIWebSocketHandler ) , so the page plays on the port it came from
  *   GET /observatory   a live map of where everyone is , the job , the leaderboard
  *   GET /world.json    a 100 x 100 density map of the city , the job , the leaderboard
  *   GET /stats.json    the server's own numbers : tick time , fan-out time , late ticks , bandwidth
@@ -158,7 +158,6 @@ struct webfile
 };
 static struct webfile webFiles[WEB_MAX_FILES];
 static unsigned int webCount = 0;
-static unsigned int wsPortHint = 0;
 static unsigned long webLargest = 0;
 static char webRootPath[512] = "";
 static int64_t lastScan = 0;
@@ -271,13 +270,12 @@ static void HandleRequest(struct AmmServer_APIRequest * rqst,struct AmmServer_AP
       WriteLiteral(res,"{\"error\":\"could not read the file\"}");
     }
   }
-  else if (AmmServer_APIRequestMatch(rqst,"/net.json"))
+  else if (AmmServer_APIRequestMatch(rqst,"/ws"))
   {
-    AmmServer_APIResponseReset(res,200,"application/json");
-    res->extraHeaders = "Cache-Control: no-cache\r\n";
-    WriteLiteral(res,"{\"ws_port\":");
-    AmmServer_APIResponseWriteInteger(res,wsPortHint);
-    WriteLiteral(res,",\"ws_path\":\"/ws\"}");
+    /* only a proper upgrade is handed over ; a plain GET lands here */
+    AmmServer_APIResponseReset(res,426,"text/plain; charset=utf-8");
+    res->extraHeaders = "Upgrade: websocket\r\n";
+    WriteLiteral(res,"This is Out on Parole Online's game socket : connect with a WebSocket ( ws://this-host/ws ).\n");
   }
   else if ( AmmServer_APIRequestMatch(rqst,"/observatory") || AmmServer_APIRequestMatch(rqst,"/") || AmmServer_APIRequestMatch(rqst,"/index.html") )
   {
@@ -305,9 +303,16 @@ static void HandleRequest(struct AmmServer_APIRequest * rqst,struct AmmServer_AP
   }
 }
 
-int http_start(unsigned int port,unsigned int wsPort,const char * webRoot)
+/* On AmmarServer's event loop : a GET /ws it has just answered 101 on. ws.c takes the socket from here. */
+static void HandleWebSocket(struct AmmServer_Instance * instance,const struct AmmServer_APIRequest * rqst,int fd,
+                            const char * leftover,unsigned int leftoverLength,void * userData)
 {
-  wsPortHint = wsPort;
+  (void) instance; (void) rqst; (void) userData;
+  ws_adopt(fd,leftover,leftoverLength);
+}
+
+int http_start(unsigned int port,const char * webRoot,int webSocket)
+{
   if (webRoot!=0) { snprintf(webRootPath,sizeof(webRootPath),"%s",webRoot); scan_web(webRoot,"",0); lastScan = now_ns(); }
   /* the density map is the biggest JSON answer ( 10,000 numbers of up to 5 digits and their commas ) ; the
    * response buffer is one per server , so it can as well hold the biggest file whole */
@@ -315,6 +320,8 @@ int http_start(unsigned int port,unsigned int wsPort,const char * webRoot)
   if (webLargest+1024>size) { size = webLargest+1024; }
   struct AmmServer_Instance * instance = AmmServer_StartAPI("starfall-http","0.0.0.0",port,"/dev/null",(void *) &HandleRequest,(unsigned int) size);
   if (instance==0) { return 0; }
+  if ( webSocket && !AmmServer_SetAPIWebSocketHandler(instance,"/ws",&HandleWebSocket,0) )
+  { fprintf(stderr,"starfall: AmmarServer would not take the WebSocket handler , browsers cannot play on port %u\n",port); }
   if (webCount>0) { fprintf(stderr,"starfall: AmmarServer %s serving the game ( %u files from %s ) on http://0.0.0.0:%u/ , the observatory on /observatory\n",AmmServer_Version(),webCount,webRoot,port); }
   else            { fprintf(stderr,"starfall: AmmarServer %s serving the observatory on http://0.0.0.0:%u/ ( no client files at %s )\n",AmmServer_Version(),port,webRoot ? webRoot : "-"); }
   return 1;

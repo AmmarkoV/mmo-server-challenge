@@ -312,9 +312,11 @@ int  net_session_frames(struct rx * r,struct session * s,const uint8_t * d,uint3
 void net_session_gone(struct rx * r,struct session * s);
 void net_rx_hand_over(struct rx * r);
 
-/* The WebSocket endpoint ( ws.c ) : ws://host:port/ws carrying the plain frame stream , the same as the
- * challenge's bridge , so a browser reaches the game without it. */
-int  ws_start(const char * bindAddr,unsigned int port,unsigned int httpPort);
+/* The WebSocket endpoint ( ws.c ) : ws://host:HTTP_PORT/ws carrying the plain frame stream , the same as the
+ * challenge's bridge , so a browser reaches the game without it. AmmarServer answers the upgrade and hands
+ * the socket to ws_adopt ( on its own thread ). */
+int  ws_start(void);
+void ws_adopt(int fd,const char * leftover,unsigned int leftoverLength);
 uint32_t ws_send(struct session * s,const uint8_t * rel,uint32_t relLen,const uint8_t * unrel,uint32_t unrelLen);
 void ws_conn_free(struct wsconn * c);
 
@@ -361,6 +363,6 @@ struct world_snapshot
 void snapshot_publish(const struct world_snapshot * s);
 void snapshot_read(struct world_snapshot * s);
 
-int http_start(unsigned int port,unsigned int wsPort,const char * webRoot);
+int http_start(unsigned int port,const char * webRoot,int webSocket);
 
 #endif

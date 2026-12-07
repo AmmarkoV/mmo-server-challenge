@@ -15,7 +15,7 @@ when the word goes round about **the job** somewhere in the city, get there.
 | **Batch kernels** | SIMD: AVX-512 on the official Ice Lake box, AVX2 elsewhere, checked bit for bit against a scalar reference at build time |
 | **Terrain** | Out on Parole's city as the core terrain map: every house, shop, tower and warehouse is solid, you walk anywhere else, cars keep to the asphalt |
 | **Browser client** | a **3D city in three.js** (`web/index.html`), and the original top-down 2D client (`web/2d.html`) |
-| **Browser transport** | the server's own **WebSocket endpoint** (`src/ws.c`), so browsers play without the bridge; the challenge's bridge works too |
+| **Browser transport** | a **WebSocket on the HTTP port**: AmmarServer upgrades `/ws` and hands the socket to `src/ws.c`, so browsers play without the bridge; the challenge's bridge works too |
 | **HTTP side** | [AmmarServer](https://github.com/AmmarkoV/AmmarServer) in API mode (pinned commit), serving **the game itself**, the live **observatory** and JSON |
 | **Dependencies** | `build-essential cmake git ca-certificates`, nothing else. `build.sh` fetches AmmarServer, Out on Parole and three.js at pinned versions |
 
@@ -179,14 +179,16 @@ server with `START_CASH=300` or more).
 ## The WebSocket endpoint
 
 Browsers can't send UDP, so the challenge bridges them: its bridge serves `web/` and turns a WebSocket at `/ws` into
-the UDP transport. This server also speaks that WebSocket itself (`src/ws.c`), on `WS_PORT` (default `PORT + 1001`,
-so **8001**): `ws://host:8001/ws`, binary messages holding the plain frame stream both ways, the same as the
-bridge. The page asks AmmarServer's `/net.json` where the socket is, and falls back to `/ws` on its own host when
-there's no `net.json`, so one page works both ways.
+the UDP transport. This server also speaks that WebSocket itself, on the same port as the page:
+`ws://host:8000/ws`, binary messages holding the plain frame stream both ways, the same as the bridge. The page
+always connects to `/ws` on the host and port it came from, so one page works both ways (`?ws=…` overrides it).
 
-One thread runs an epoll loop: it accepts, does the HTTP upgrade (SHA-1 and base64 are in the file), unmasks what
-clients send, and feeds their frames to the very parser, rate limits and game that UDP clients go through, through
-an inbox of its own. On the way out, the fan-out worker that built a client's tick writes it straight to the socket
+AmmarServer does the HTTP side. `http.c` registers `/ws` with `AmmServer_SetAPIWebSocketHandler`, a hook added to
+AmmarServer's API mode for this. On its event loop AmmarServer checks the RFC 6455 opening handshake, answers
+`101 Switching Protocols` itself, takes the socket off its loop and hands it over with any bytes the client
+pipelined behind the handshake. A plain `GET /ws` gets `426` and a malformed upgrade gets `400`. `src/ws.c`
+queues each handed-over socket for its own thread, an epoll loop that unmasks what clients send and feeds their
+frames to the very parser, rate limits and game that UDP clients go through, through an inbox of its own. On the way out, the fan-out worker that built a client's tick writes it straight to the socket
 as one WebSocket message (no reliability layer: TCP already orders and delivers), and whatever the kernel won't take
 waits for the ws thread to finish when the socket drains. A client that falls 512 KB behind is dropped, the same as a
 UDP client that stops acking. A malformed core frame closes the socket, as it drops a UDP client.
@@ -198,7 +200,7 @@ AmmarServer runs in API mode on `HTTP_PORT` (default `PORT + 1000`, so **8000**)
 | | |
 |---|---|
 | `GET /` and every file in `web/` | the browser client (the 3D city, `2d.html`, `city.json`, three.js, the sounds) |
-| `GET /net.json` | where the game's WebSocket is: `{"ws_port":8001,"ws_path":"/ws"}` |
+| `GET /ws` (upgrade) | the game's WebSocket, handed to `src/ws.c` (see above) |
 | `GET /observatory` | a live heat map of where everyone is, the job, the leaderboard and the server's own numbers |
 | `GET /world.json` | a 100 × 100 density map, the job, the leaderboard |
 | `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups |
@@ -209,7 +211,8 @@ listed at start and again (at most once a second) when a request misses, and not
 opened, so no URL can reach outside the folder. They are read from disk per request, so an edited page shows on the
 next reload, and three.js goes out gzipped (170 KB instead of 690 KB) to browsers that accept it. The tick thread
 publishes a snapshot once a second under a mutex that it holds only for a `memcpy`, so watching the
-observatory cannot slow a tick down. If either port can't be bound, the game runs without it.
+observatory cannot slow a tick down. If the port can't be bound, the game runs without it (UDP and the bridge
+still work).
 
 ## Architecture
 
@@ -223,11 +226,11 @@ observatory cannot slow a tick down. If either port can't be bound, the game run
  rate limits, 5 s idle timeout           4. grid: cells (SIMD), counting sort,     INFO / LEAVE / CHAT (reliable)
  ── inbox (mutex, once per pass) ──>        records encoded once, in cell order    STATE (SIMD copies) + TICK_END
                                          5. fan-out ──────────────────────────>    pack 1,400-byte segments
- ws thread (epoll , WS_PORT)                                                       sendmmsg + UDP_SEGMENT (GSO)
- upgrade , unmask , same frame parser                                              or, for a WebSocket client ,
+ ws thread (epoll , sockets AmmarServer upgraded)                                  sendmmsg + UDP_SEGMENT (GSO)
+ unmask , same frame parser                                                        or, for a WebSocket client ,
  ── its own inbox ──────────────────>                                              one message straight to its socket
 
- AmmarServer (one epoll thread , HTTP_PORT) : web/ , /net.json , /observatory , /world.json , /stats.json
+ AmmarServer (one epoll thread , HTTP_PORT) : web/ , /ws upgrade -> ws thread , /observatory , /world.json , /stats.json
 ```
 
 - **No locks between a datagram and its answer**, except the inbox. A session's receive side (acks, reordering,
@@ -307,8 +310,8 @@ At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the ke
 | `src/game.c` | the world, the tick loop, the grid, the fan-out and its worker pool |
 | `src/simd.h` | the SIMD batch kernels and their scalar references |
 | `src/simd_selftest.c` | the bit-exactness check `build.sh` runs |
-| `src/ws.c` | the WebSocket endpoint for browsers |
-| `src/http.c` | AmmarServer: the client's files, `/net.json`, the observatory, the JSON |
+| `src/ws.c` | the WebSocket endpoint for browsers (sockets AmmarServer upgraded) |
+| `src/http.c` | AmmarServer: the client's files, the `/ws` hand-over, the observatory, the JSON |
 | `src/main.c` | configuration from the environment |
 | `web/index.html`, `web/game3d.js` | the 3D client (three.js, no build step) |
 | `web/2d.html` | the top-down 2D client (one file, Canvas 2D) |
@@ -319,11 +322,11 @@ At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the ke
 ```bash
 sudo ./install.sh                          # build-essential cmake git ca-certificates
 ./build.sh                                 # fetches AmmarServer and Out on Parole at pinned commits, builds build/starfall
-HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game on http://localhost:8000/ , ws://localhost:8001/ws
+HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game and ws://…/ws on http://localhost:8000/
 ```
 
 `run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `HTTP_PORT` (`0` turns AmmarServer
-off), `WS_PORT` (`0` turns the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
+and with it the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
 and `START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts
 at 0). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
 checkout instead of the pinned commit; CI and the scoring box set neither.

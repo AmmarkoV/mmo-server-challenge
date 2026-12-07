@@ -41,13 +41,11 @@ function frame(op,body){ // body: array of [type,value]
   }
   return new Uint8Array(buf);
 }
-// Where the game is : AmmarServer's /net.json names the game server's own WebSocket port ; served through the
-// challenge's bridge there is no net.json , and the socket is /ws on this very host.
+// Where the game is : /ws on this very host and port , both when AmmarServer serves the page ( it upgrades /ws
+// and hands the socket to the game server ) and through the challenge's bridge. ?ws=... overrides it.
 async function wsURL(){
   const proto=location.protocol==="https:"?"wss://":"ws://";
   if(Q.get("ws"))return Q.get("ws");
-  try{const r=await fetch("net.json",{cache:"no-store"});
-    if(r.ok){const j=await r.json();if(j&&j.ws_port)return proto+location.hostname+":"+j.ws_port+(j.ws_path||"/ws");}}catch(e){}
   return proto+location.host+"/ws";
 }
 

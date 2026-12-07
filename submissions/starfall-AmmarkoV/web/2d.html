@@ -146,13 +146,11 @@ const names=new Map();
 let hot={x:5000,y:5000,r:200,since:0},jobKind=null;
 let moveSeq=1,useSeq=1,layerSeq=1,lastDir=[0,0],lastUseAt=0,zoom=2,showMap=false;
 
-// Where the game is : AmmarServer's /net.json names the game server's own WebSocket port ; served through the
-// challenge's bridge there is no net.json , and the socket is /ws on this very host.
+// Where the game is : /ws on this very host and port , both when AmmarServer serves the page ( it upgrades /ws
+// and hands the socket to the game server ) and through the challenge's bridge. ?ws=... overrides it.
 async function wsURL(){
   const proto=location.protocol==="https:"?"wss://":"ws://",q=new URLSearchParams(location.search);
   if(q.get("ws"))return q.get("ws");
-  try{const r=await fetch("net.json",{cache:"no-store"});
-    if(r.ok){const j=await r.json();if(j&&j.ws_port)return proto+location.hostname+":"+j.ws_port+(j.ws_path||"/ws");}}catch(e){}
   return proto+location.host+"/ws";
 }
 async function connect(name){

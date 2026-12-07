@@ -1,17 +1,18 @@
 /*
- * The WebSocket endpoint : browsers play over ws://host:WS_PORT/ws without the challenge's bridge.
+ * The WebSocket endpoint : browsers play over ws://host:HTTP_PORT/ws , on the same port as the page.
  *
  * The messages are the bridge's ( docs/CORE.md -> Browser client ) : binary WebSocket messages carrying the
  * plain frame stream , u16 len , u8 opcode , payload , both ways , any number of frames to a message. So the
- * same page plays through the bridge ( ws://<its host>/ws ) and straight against this server ; the page finds
- * out which from AmmarServer's /net.json ( http.c ).
+ * same page plays through the bridge ( ws://<its host>/ws ) and straight against this server.
  *
- * One thread , one epoll set : it accepts , does the HTTP upgrade , unmasks what clients send and feeds the
- * frames to net.c's parser , which turns them into the same events UDP clients make. Nothing in the game knows
- * the difference except the send side : the fan-out worker that built a client's tick hands it to ws_send ,
- * which writes it straight to the socket ( one write per client per tick ) and keeps whatever the kernel would
- * not take for this thread to finish when the socket drains. A client that falls MAX_BACKLOG bytes behind is
- * dropped , as a UDP client that stops acking is.
+ * AmmarServer does the HTTP side : a GET /ws that asks to upgrade is answered 101 on its event loop and the
+ * socket handed to ws_adopt ( http.c registers it with AmmServer_SetAPIWebSocketHandler ). ws_adopt only queues
+ * it and wakes this module's thread , which owns it from then on : one thread , one epoll set , it unmasks what
+ * clients send and feeds the frames to net.c's parser , which turns them into the same events UDP clients make.
+ * Nothing in the game knows the difference except the send side : the fan-out worker that built a client's
+ * tick hands it to ws_send , which writes it straight to the socket ( one write per client per tick ) and keeps
+ * whatever the kernel would not take for this thread to finish when the socket drains. A client that falls
+ * MAX_BACKLOG bytes behind is dropped , as a UDP client that stops acking is.
  *
  * Lifetimes : a connection is freed here until it has a session ; after that it belongs to the session , and
  * the tick thread frees both ( net_free_session -> ws_conn_free ) when it handles the close , by which time no
@@ -26,25 +27,21 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/uio.h>
-#include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <strings.h>
 
 #define WS_MAX_CONNS     8192
-#define WS_HANDSHAKE_MAX 8192           /* bytes of HTTP request before the upgrade                    */
 #define WS_MSG_MAX       65536          /* the biggest WebSocket frame a client may send               */
-#define WS_HANDSHAKE_NS  (5LL*1000000000LL)
+#define WS_IN_MAX        (WS_MSG_MAX*2+65536)   /* raw bytes held unparsed , pipelined leftovers included */
 
-enum { WS_HANDSHAKE = 0 , WS_OPEN , WS_CLOSED };
+enum { WS_ADOPTED = 0 , WS_OPEN , WS_CLOSED };
 
 struct wsconn
 {
   int fd;
   int state;                            /* ws thread only */
-  int64_t since;
   struct session * s;                   /* once upgraded */
-  struct wsconn * next , * prev;        /* the ws thread's list of live connections */
+  struct wsconn * next , * prev;        /* the ws thread's list of live connections ( adopt queue before ) */
 
   uint8_t * in;                         /* raw bytes read , not yet parsed */
   uint32_t inLen,inCap;
@@ -58,61 +55,13 @@ struct wsconn
   int broken;                           /* a write failed : nothing more goes out */
 };
 
-static int epfd = -1 , lfd = -1;
+static int epfd = -1 , wakeFd = -1;
 static struct rx * wsRx = 0;
-static unsigned int liveConns = 0 , httpPortForHint = 0;
+static unsigned int liveConns = 0;
 static struct wsconn * conns = 0;
+static pthread_mutex_t adoptLock = PTHREAD_MUTEX_INITIALIZER;
+static struct wsconn * adopted = 0;     /* handed over by AmmarServer's thread , not yet taken in */
 static uint32_t nextId = 0x40000001u;   /* WebSocket session ids : their own range , odd like UDP's */
-
-/* ------------------------------------------------------------------ SHA-1 and base64 , for the handshake only */
-static uint32_t rol(uint32_t v,int b) { return (v<<b)|(v>>(32-b)); }
-
-static void sha1(const uint8_t * msg,size_t len,uint8_t out[20])
-{
-  uint32_t h[5] = { 0x67452301u , 0xEFCDAB89u , 0x98BADCFEu , 0x10325476u , 0xC3D2E1F0u };
-  size_t total = ((len+8)/64+1)*64;
-  uint8_t * m = (uint8_t *) calloc(total,1);
-  if (m==0) { memset(out,0,20); return; }
-  memcpy(m,msg,len);
-  m[len] = 0x80;
-  uint64_t bits = (uint64_t) len*8;
-  for (int i=0; i<8; i++) { m[total-1-i] = (uint8_t) (bits>>(8*i)); }
-  for (size_t off=0; off<total; off+=64)
-  {
-    uint32_t w[80];
-    for (int i=0; i<16; i++) { w[i] = (uint32_t) m[off+4*i]<<24 | (uint32_t) m[off+4*i+1]<<16 | (uint32_t) m[off+4*i+2]<<8 | m[off+4*i+3]; }
-    for (int i=16; i<80; i++) { w[i] = rol(w[i-3]^w[i-8]^w[i-14]^w[i-16],1); }
-    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
-    for (int i=0; i<80; i++)
-    {
-      uint32_t f,k;
-      if (i<20)      { f = (b&c)|((~b)&d);       k = 0x5A827999u; }
-      else if (i<40) { f = b^c^d;                k = 0x6ED9EBA1u; }
-      else if (i<60) { f = (b&c)|(b&d)|(c&d);    k = 0x8F1BBCDCu; }
-      else           { f = b^c^d;                k = 0xCA62C1D6u; }
-      uint32_t t = rol(a,5)+f+e+k+w[i];
-      e=d; d=c; c=rol(b,30); b=a; a=t;
-    }
-    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
-  }
-  free(m);
-  for (int i=0; i<5; i++) { out[4*i]=(uint8_t)(h[i]>>24); out[4*i+1]=(uint8_t)(h[i]>>16); out[4*i+2]=(uint8_t)(h[i]>>8); out[4*i+3]=(uint8_t) h[i]; }
-}
-
-static void base64(const uint8_t * in,size_t n,char * out)
-{
-  static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  size_t o = 0;
-  for (size_t i=0; i<n; i+=3)
-  {
-    uint32_t v = (uint32_t) in[i]<<16 | (uint32_t) ((i+1<n)?in[i+1]:0)<<8 | ((i+2<n)?in[i+2]:0);
-    out[o++] = tab[(v>>18)&63];
-    out[o++] = tab[(v>>12)&63];
-    out[o++] = (i+1<n) ? tab[(v>>6)&63] : '=';
-    out[o++] = (i+2<n) ? tab[v&63] : '=';
-  }
-  out[o] = 0;
-}
 
 /* ------------------------------------------------------------------ the send side ( any thread ) */
 
@@ -259,120 +208,6 @@ static void conn_close(struct wsconn * c,uint16_t code)
   }
 }
 
-/* A request that is not an upgrade : a line of text pointing at the game , then close. */
-static void plain_reply(struct wsconn * c,int status,const char * text)
-{
-  char r[512];
-  int n = snprintf(r,sizeof(r),"HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                   status,(status==200) ? "OK" : (status==426) ? "Upgrade Required" : "Bad Request",strlen(text),text);
-  if (n>0) { ssize_t w = send(c->fd,r,(size_t) n,MSG_DONTWAIT|MSG_NOSIGNAL); (void) w; }
-  conn_close(c,0);
-}
-
-static const char * header_value(const char * req,const char * name,size_t * len)
-{
-  size_t nl = strlen(name);
-  const char * p = strstr(req,"\r\n");
-  while (p!=0)
-  {
-    p += 2;
-    if ( (p[0]=='\r') || (p[0]==0) ) { break; }
-    if ( (strncasecmp(p,name,nl)==0) && (p[nl]==':') )
-    {
-      const char * v = p+nl+1;
-      while ( (*v==' ') || (*v=='\t') ) { v++; }
-      const char * e = strstr(v,"\r\n");
-      if (e==0) { return 0; }
-      while ( (e>v) && ((e[-1]==' ')||(e[-1]=='\t')) ) { e--; }
-      *len = (size_t) (e-v);
-      return v;
-    }
-    p = strstr(p,"\r\n");
-  }
-  return 0;
-}
-
-static int has_token(const char * v,size_t n,const char * token)
-{
-  size_t tl = strlen(token);
-  for (size_t i=0; i+tl<=n; i++)
-  {
-    if ( (strncasecmp(v+i,token,tl)==0) && ((i==0)||(v[i-1]==' ')||(v[i-1]==',')) && ((i+tl==n)||(v[i+tl]==',')||(v[i+tl]==' ')) ) { return 1; }
-  }
-  return 0;
-}
-
-/* 1 upgraded ( bytes after the request stay in c->in ) , 0 waiting for more , -1 closed */
-static int handshake(struct wsconn * c)
-{
-  uint8_t * end = (uint8_t *) memmem(c->in,c->inLen,"\r\n\r\n",4);
-  if (end==0)
-  {
-    if (c->inLen>=WS_HANDSHAKE_MAX) { plain_reply(c,400,"request too large\n"); return -1; }
-    return 0;
-  }
-  uint32_t reqLen = (uint32_t) (end-c->in)+4;
-  char * req = (char *) malloc(reqLen+1);
-  if (req==0) { conn_close(c,0); return -1; }
-  memcpy(req,c->in,reqLen);
-  req[reqLen] = 0;
-
-  char hint[256];
-  if (httpPortForHint) { snprintf(hint,sizeof(hint),"This is Out on Parole Online's game socket ( ws://this-host/ws ). The game is served on port %u.\n",httpPortForHint); }
-  else { snprintf(hint,sizeof(hint),"This is Out on Parole Online's game socket ( ws://this-host/ws ).\n"); }
-
-  int isGet = (strncmp(req,"GET ",4)==0);
-  const char * path = req+4;
-  size_t pathLen = strcspn(path," ?");
-  int isWs = isGet && (pathLen==3) && (memcmp(path,"/ws",3)==0);
-  size_t ul=0,cl=0,kl=0,vl=0;
-  const char * up  = header_value(req,"Upgrade",&ul);
-  const char * con = header_value(req,"Connection",&cl);
-  const char * key = header_value(req,"Sec-WebSocket-Key",&kl);
-  const char * ver = header_value(req,"Sec-WebSocket-Version",&vl);
-  int upgrade = up && has_token(up,ul,"websocket") && con && has_token(con,cl,"upgrade");
-
-  if ( (!isWs) || (!upgrade) )
-  {
-    free(req);
-    plain_reply(c,isWs ? 426 : (isGet ? 200 : 400),hint);
-    return -1;
-  }
-  if ( (key==0) || (kl==0) || (kl>64) || (ver==0) || (vl!=2) || (memcmp(ver,"13",2)!=0) )
-  {
-    free(req);
-    plain_reply(c,400,"a WebSocket upgrade needs Sec-WebSocket-Key and Sec-WebSocket-Version: 13\n");
-    return -1;
-  }
-  if (liveConns>WS_MAX_CONNS) { free(req); plain_reply(c,400,"the server is full\n"); return -1; }
-
-  char kk[128];
-  memcpy(kk,key,kl);
-  memcpy(kk+kl,"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",36);
-  uint8_t digest[20];
-  sha1((const uint8_t *) kk,kl+36,digest);
-  char accept[32];
-  base64(digest,20,accept);
-  free(req);
-
-  char resp[256];
-  int rn = snprintf(resp,sizeof(resp),"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",accept);
-  struct iovec iov = { resp , (size_t) rn };
-  pthread_mutex_lock(&c->lock);
-  write_out(c,&iov,1);
-  pthread_mutex_unlock(&c->lock);
-
-  memmove(c->in,c->in+reqLen,c->inLen-reqLen);
-  c->inLen -= reqLen;
-  c->state = WS_OPEN;
-  uint32_t id = nextId;
-  nextId += 2;
-  if (nextId<0x40000001u) { nextId = 0x40000001u; }
-  c->s = net_session_open(wsRx,c,id);
-  if (c->s==0) { conn_close(c,1011); return -1; }
-  return 1;
-}
-
 /* Hand the whole frames in c->stream to the game. 0 = the client broke the protocol. */
 static int feed_frames(struct wsconn * c)
 {
@@ -458,7 +293,7 @@ static void on_readable(struct wsconn * c)
     if (c->inCap-c->inLen<4096)
     {
       uint32_t cap = (c->inCap==0) ? 8192 : c->inCap*2;
-      if (cap>WS_MSG_MAX*2+WS_HANDSHAKE_MAX) { conn_close(c,1009); return; }
+      if (cap>WS_IN_MAX) { conn_close(c,1009); return; }
       uint8_t * p = (uint8_t *) realloc(c->in,cap);
       if (p==0) { conn_close(c,1011); return; }
       c->in = p;
@@ -474,12 +309,6 @@ static void on_readable(struct wsconn * c)
       return;
     }
     c->inLen += (uint32_t) r;
-    if (c->state==WS_HANDSHAKE)
-    {
-      int h = handshake(c);
-      if (h<0) { return; }
-      if (h==0) { continue; }
-    }
     if (!parse_frames(c)) { return; }
   }
 }
@@ -511,42 +340,84 @@ static void on_writable(struct wsconn * c)
   if (broken) { conn_close(c,0); }
 }
 
-static void on_accept(void)
+/* Called on AmmarServer's event loop thread with a socket it has just answered 101 on : queue it for this
+ * module's thread , with whatever the client pipelined behind the handshake , and wake it. */
+void ws_adopt(int fd,const char * leftover,unsigned int leftoverLength)
 {
-  for (;;)
+  struct wsconn * c = (struct wsconn *) calloc(1,sizeof(struct wsconn));
+  if (c==0) { close(fd); return; }
+  if (leftoverLength>0)
   {
-    int fd = accept4(lfd,0,0,SOCK_NONBLOCK|SOCK_CLOEXEC);
-    if (fd<0) { return; }
-    if (liveConns>=WS_MAX_CONNS+64) { close(fd); continue; }
-    int one = 1;
-    setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
-    setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&one,sizeof(one));
-    struct wsconn * c = (struct wsconn *) calloc(1,sizeof(struct wsconn));
-    if (c==0) { close(fd); continue; }
-    c->fd = fd;
-    c->state = WS_HANDSHAKE;
-    c->since = now_ns();
-    pthread_mutex_init(&c->lock,0);
+    uint32_t cap = 8192;
+    while (cap<leftoverLength+4096) { cap*=2; }
+    c->in = (uint8_t *) malloc(cap);
+    if (c->in==0) { free(c); close(fd); return; }
+    memcpy(c->in,leftover,leftoverLength);
+    c->inLen = leftoverLength;
+    c->inCap = cap;
+  }
+  c->fd = fd;
+  c->state = WS_ADOPTED;
+  pthread_mutex_init(&c->lock,0);
+
+  pthread_mutex_lock(&adoptLock);
+  c->next = adopted;
+  adopted = c;
+  pthread_mutex_unlock(&adoptLock);
+  uint64_t one = 1;
+  ssize_t w = write(wakeFd,&one,sizeof(one));
+  (void) w;
+}
+
+/* On this thread : take in every socket ws_adopt queued , give each a session and parse what came with it. */
+static void take_adopted(void)
+{
+  uint64_t n;
+  ssize_t r = read(wakeFd,&n,sizeof(n));
+  (void) r;
+  pthread_mutex_lock(&adoptLock);
+  struct wsconn * list = adopted;
+  adopted = 0;
+  pthread_mutex_unlock(&adoptLock);
+
+  while (list)
+  {
+    struct wsconn * c = list;
+    list = c->next;
+    c->next = c->prev = 0;
+    if (liveConns>=WS_MAX_CONNS)
+    {
+      static const uint8_t full[4] = { 0x88 , 2 , 1013>>8 , 1013&0xFF };   /* close : try again later */
+      ssize_t w = send(c->fd,full,sizeof(full),MSG_DONTWAIT|MSG_NOSIGNAL);
+      (void) w;
+      conn_free(c);
+      continue;
+    }
     struct epoll_event ev = { .events = EPOLLIN|EPOLLRDHUP , .data.ptr = c };
-    if (epoll_ctl(epfd,EPOLL_CTL_ADD,fd,&ev)!=0) { conn_free(c); continue; }
+    if (epoll_ctl(epfd,EPOLL_CTL_ADD,c->fd,&ev)!=0) { conn_free(c); continue; }
     c->next = conns;
     if (conns) { conns->prev = c; }
     conns = c;
     liveConns++;
+    c->state = WS_OPEN;
+
+    uint32_t id = nextId;
+    nextId += 2;
+    if (nextId<0x40000001u) { nextId = 0x40000001u; }
+    c->s = net_session_open(wsRx,c,id);
+    if (c->s==0) { conn_close(c,1011); continue; }
+    if (c->inLen>0) { parse_frames(c); }
   }
 }
 
-/* Close what the game killed ( a full server , no HELLO in time , too far behind , a failed write ) and
- * handshakes that never finished. */
+/* Close what the game killed ( a full server , no HELLO in time , too far behind , a failed write ). */
 static void sweep(void)
 {
-  int64_t now = now_ns();
   struct wsconn * c = conns;
   while (c)
   {
     struct wsconn * next = c->next;
-    if (c->state==WS_HANDSHAKE) { if (now-c->since>WS_HANDSHAKE_NS) { conn_close(c,0); } }
-    else if (c->s && atomic_load_explicit(&c->s->kill,memory_order_relaxed))
+    if (c->s && atomic_load_explicit(&c->s->kill,memory_order_relaxed))
     {
       pthread_mutex_lock(&c->lock);
       int broken = c->broken;
@@ -567,7 +438,7 @@ static void * ws_main(void * arg)
     int n = epoll_wait(epfd,evs,256,20);
     for (int i=0; i<n; i++)
     {
-      if (evs[i].data.ptr==0) { on_accept(); continue; }
+      if (evs[i].data.ptr==0) { take_adopted(); continue; }
       struct wsconn * c = (struct wsconn *) evs[i].data.ptr;
       if (c->state==WS_CLOSED) { continue; }         /* closed earlier in this batch : still ours until hand_over */
       if (evs[i].events & EPOLLOUT) { on_writable(c); if (c->state==WS_CLOSED) { continue; } }
@@ -581,31 +452,17 @@ static void * ws_main(void * arg)
   return 0;
 }
 
-int ws_start(const char * bindAddr,unsigned int port,unsigned int httpPort)
+/* Before AmmarServer starts serving : the thread and the wake-up fd ws_adopt hands sockets over through. */
+int ws_start(void)
 {
-  httpPortForHint = httpPort;
   wsRx = net_rx_extra();
   if (wsRx==0) { fprintf(stderr,"starfall: no inbox left for the WebSocket endpoint\n"); return 0; }
-  lfd = socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
-  if (lfd<0) { perror("starfall: websocket socket"); return 0; }
-  int one = 1;
-  setsockopt(lfd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
-  struct sockaddr_in a;
-  memset(&a,0,sizeof(a));
-  a.sin_family = AF_INET;
-  a.sin_port = htons((uint16_t) port);
-  if (inet_pton(AF_INET,bindAddr,&a.sin_addr)!=1) { fprintf(stderr,"starfall: bad bind address %s\n",bindAddr); return 0; }
-  if ( (bind(lfd,(struct sockaddr *) &a,sizeof(a))!=0) || (listen(lfd,1024)!=0) )
-  {
-    fprintf(stderr,"starfall: cannot listen on tcp %s:%u : %s\n",bindAddr,port,strerror(errno));
-    close(lfd);
-    lfd = -1;
-    return 0;
-  }
   epfd = epoll_create1(EPOLL_CLOEXEC);
   if (epfd<0) { perror("starfall: epoll"); return 0; }
+  wakeFd = eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+  if (wakeFd<0) { perror("starfall: eventfd"); return 0; }
   struct epoll_event ev = { .events = EPOLLIN , .data.ptr = 0 };
-  epoll_ctl(epfd,EPOLL_CTL_ADD,lfd,&ev);
+  if (epoll_ctl(epfd,EPOLL_CTL_ADD,wakeFd,&ev)!=0) { perror("starfall: epoll_ctl"); return 0; }
 
   pthread_t th;
   if (pthread_create(&th,0,ws_main,0)!=0) { fprintf(stderr,"starfall: cannot start the WebSocket thread\n"); return 0; }

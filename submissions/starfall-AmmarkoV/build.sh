@@ -8,10 +8,11 @@ HERE="$(pwd)"
 BUILD="$HERE/build"
 mkdir -p "$BUILD"
 
-# AmmarServer , the HTTP server behind the observatory ( src/http.c ) , pinned by commit. It needs API mode
-# ( AmmServer_StartAPI and the AmmServer_APIResponseWrite* writers ).
+# AmmarServer , the HTTP server behind the browser client and the observatory ( src/http.c ) , pinned by commit.
+# It needs API mode ( AmmServer_StartAPI and the AmmServer_APIResponseWrite* writers ) and the WebSocket
+# hand-over ( AmmServer_SetAPIWebSocketHandler ) that ws.c takes browser sockets from.
 AMMARSERVER_REPO="https://github.com/AmmarkoV/AmmarServer.git"
-AMMARSERVER_COMMIT="912bc5982a5835a4c04124b2743eb98856aaf0bc"
+AMMARSERVER_COMMIT="bc269d36acdd636b129278635a9237c72b6efefa"
 AMMARSERVER="$BUILD/AmmarServer"
 
 if [ -n "${AMMARSERVER_SRC:-}" ]; then
@@ -32,6 +33,10 @@ else
   fi
   git -C "$AMMARSERVER" fetch -q --depth 1 origin "$AMMARSERVER_COMMIT"
   git -C "$AMMARSERVER" -c advice.detachedHead=false checkout -q FETCH_HEAD
+fi
+if ! grep -q 'AmmServer_SetAPIWebSocketHandler' "$AMMARSERVER/src/AmmServerlib/AmmServerlib.h"; then
+  echo "AmmarServer at $AMMARSERVER has no AmmServer_SetAPIWebSocketHandler : starfall needs a version with the WebSocket hand-over" >&2
+  exit 1
 fi
 
 # Out on Parole ( https://github.com/shaydex-codes/outonparole , by shaydex ) , the game this one is themed on ,

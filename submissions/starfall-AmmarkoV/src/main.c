@@ -8,9 +8,8 @@
  *   PORTS          how many UDP ports , default 16
  *   BIND           address to bind , default 0.0.0.0
  *   WORKERS        fan-out threads , the tick thread included , default = online CPUs
- *   HTTP_PORT      AmmarServer : the browser client , the observatory and the JSON , default PORT+1000 ;
- *                  0 turns it off
- *   WS_PORT        the WebSocket endpoint browsers play through , default PORT+1001 ; 0 turns it off
+ *   HTTP_PORT      AmmarServer : the browser client , its WebSocket ( /ws ) , the observatory and the JSON ,
+ *                  default PORT+1000 ; 0 turns it off
  *   WEB_ROOT       the browser client's files AmmarServer serves , default web
  */
 #include "starfall.h"
@@ -40,7 +39,6 @@ int main(void)
   long cpus = sysconf(_SC_NPROCESSORS_ONLN);
   unsigned int workers = (unsigned int) env_u64("WORKERS",(cpus>0) ? (unsigned long long) cpus : 4);
   unsigned int httpPort = (unsigned int) env_u64("HTTP_PORT",port+1000);
-  unsigned int wsPort   = (unsigned int) env_u64("WS_PORT",port+1001);
   gameStartCash = (uint32_t) env_u64("START_CASH",0);   /* cash only : the core balance always starts at 0 */
   const char * webRoot = getenv("WEB_ROOT");
   if ( (webRoot==0) || (webRoot[0]==0) ) { webRoot = "web"; }
@@ -66,16 +64,14 @@ int main(void)
   if (!net_start(bind,port,ports)) { return 1; }
   fprintf(stderr,"starfall: udp %s:%u-%u , %u receive threads\n",bind,port,port+ports-1,ports);
 
-  /* Browsers : the WebSocket endpoint and AmmarServer are nice-to-haves , the game runs ( over UDP , and through
-   * the challenge's bridge ) whether or not their ports can be bound. */
-  if (wsPort!=0)
-  {
-    if (ws_start(bind,wsPort,httpPort)) { fprintf(stderr,"starfall: websocket ws://%s:%u/ws\n",bind,wsPort); }
-    else { fprintf(stderr,"starfall: the WebSocket endpoint could not start on port %u , carrying on without it\n",wsPort); wsPort = 0; }
-  }
+  /* Browsers : AmmarServer serves the page and upgrades GET /ws for ws.c , on the one port. It is a nice-to-have ,
+   * the game runs ( over UDP , and through the challenge's bridge ) whether or not that port can be bound. */
   if (httpPort!=0)
   {
-    if (!http_start(httpPort,wsPort,webRoot)) { fprintf(stderr,"starfall: AmmarServer could not start on port %u , carrying on without it\n",httpPort); }
+    int webSocket = ws_start();
+    if (!webSocket) { fprintf(stderr,"starfall: the WebSocket endpoint could not start , browsers cannot play directly\n"); }
+    if (!http_start(httpPort,webRoot,webSocket)) { fprintf(stderr,"starfall: AmmarServer could not start on port %u , carrying on without it\n",httpPort); }
+    else if (webSocket) { fprintf(stderr,"starfall: websocket ws://%s:%u/ws\n",bind,httpPort); }
   }
 
   return game_run(seed,workers);
