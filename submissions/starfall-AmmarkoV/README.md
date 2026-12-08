@@ -17,7 +17,7 @@ when the word goes round about **the job** somewhere in the city, get there.
 | **Browser client** | a **3D city in three.js** (`web/index.html`), and the original top-down 2D client (`web/2d.html`) |
 | **Browser transport** | a **WebSocket on the HTTP port**: AmmarServer upgrades `/ws` and hands the socket to `src/ws.c`, so browsers play without the bridge; the challenge's bridge works too |
 | **HTTP side** | [AmmarServer](https://github.com/AmmarkoV/AmmarServer) in API mode (pinned commit), serving **the game itself**, the live **observatory** and JSON |
-| **Dependencies** | `build-essential cmake git ca-certificates`, nothing else. `build.sh` fetches AmmarServer, Out on Parole and three.js at pinned versions |
+| **Dependencies** | `build-essential cmake git ca-certificates curl`, nothing else. `build.sh` fetches AmmarServer, Out on Parole and three.js at pinned versions |
 
 ## How to play
 
@@ -332,7 +332,7 @@ At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the ke
 ## Running it
 
 ```bash
-sudo ./install.sh                          # build-essential cmake git ca-certificates
+sudo ./install.sh                          # build-essential cmake git ca-certificates curl
 ./build.sh                                 # fetches AmmarServer and Out on Parole at pinned commits, builds build/starfall
 HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game and ws://…/ws on http://localhost:8000/
 ```

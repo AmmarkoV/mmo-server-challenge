@@ -154,9 +154,9 @@ static uint32_t maxSlot = 0;            /* every slot ever used is below this */
 static uint32_t online = 0;
 static uint32_t nextId = 1;
 static uint64_t rng;
-static uint64_t runRng;
-uint32_t gameStartCash = 0;
-uint32_t raceCountdownSecs = 60;            /* a street race goes this long after it's announced ( RACE_COUNTDOWN ) */                 /* where Dale's runs go : its own stream , so USE rolls are not shifted */
+static uint64_t runRng;                     /* where Dale's runs go : its own stream , so USE rolls are not shifted */
+uint32_t gameStartCash = 0;                 /* the cash a new player starts with : START_CASH */
+uint32_t raceCountdownSecs = 60;            /* a street race goes this long after it's announced ( RACE_COUNTDOWN ) */
 
 static uint8_t  alive[MAX_SLOTS];
 static uint32_t ids[MAX_SLOTS];

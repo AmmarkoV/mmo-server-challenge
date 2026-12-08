@@ -899,6 +899,7 @@ function updateRace(now){
   }
   el.style.display="flex";
   const [gx,gy]=race.st===RACE_ON&&!racing?race.pts[last]:race.pts[k],dx=gx-me.x,dy=gy-me.y,d=Math.hypot(dx,dy);
+  raceBeamChq.material.opacity=0.55*clamp((d-60)/240,0.15,1);   // thin out up close : drivers park inside it
   const toGo=Math.max(0,(race.start-tick)/20),secs=Math.ceil(toGo);
   const clock=s=>Math.floor(s/60)+":"+String(Math.floor(s%60)).padStart(2,"0");
   let t,txt;

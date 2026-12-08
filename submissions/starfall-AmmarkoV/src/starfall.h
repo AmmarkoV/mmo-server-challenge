@@ -366,8 +366,8 @@ static inline int terrain_allows(uint32_t cell,unsigned layer) { return (layer<4
 
 /* ------------------------------------------------------------------ the world ( game.c ) */
 int game_run(uint64_t seed,unsigned int workers);
-extern uint32_t gameStartCash;
-extern uint32_t raceCountdownSecs;   /* the cash a new player starts with : START_CASH , 0 by default */
+extern uint32_t gameStartCash;       /* the cash a new player starts with : START_CASH , 0 by default */
+extern uint32_t raceCountdownSecs;   /* announcement to start of a street race : RACE_COUNTDOWN */
 
 /* What the HTTP side shows ( http.c ) : the tick thread publishes it once a second. */
 #define DENSITY_GRID 100
