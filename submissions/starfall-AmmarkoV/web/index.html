@@ -48,7 +48,7 @@
   #big{position:fixed;left:50%;top:26%;transform:translateX(-50%);font:700 34px/1.1 "Impact","Arial Narrow",sans-serif;letter-spacing:.04em;text-align:center;
        text-shadow:0 2px 0 #000,0 0 18px #000;pointer-events:none;opacity:0;transition:opacity .35s}
   #big small{display:block;font:600 15px system-ui,sans-serif;letter-spacing:0;color:#e8e4da}
-  #msg{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);padding:6px 12px;pointer-events:none;opacity:0;transition:opacity .3s}
+  #msg{position:fixed;left:50%;bottom:112px;transform:translateX(-50%);padding:6px 12px;pointer-events:none;opacity:0;transition:opacity .3s}
   #help{position:fixed;right:14px;bottom:208px;color:#b8b2a3;font-size:12px;text-align:right;line-height:1.5;text-shadow:0 1px 2px #000}
   #help a{color:#ffcf6b}
   #mini{position:fixed;right:14px;bottom:14px;pointer-events:none}
@@ -80,6 +80,28 @@
   #join .credit{font-size:12px;color:#7a7568;margin-top:22px}
   #join a{color:#c9a75a}
   #join .keys{font-size:12px;color:#8a8577;margin-top:12px;line-height:1.6}
+  .lb .hp{display:block;width:42px;height:5px;margin:2px auto 0;background:#000a;border:1px solid #000c;border-radius:2px;overflow:hidden}
+  .lb .hp i{display:block;height:100%}
+  #arms{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);padding:6px 12px;pointer-events:none;display:none;min-width:270px;text-align:center}
+  #arms .hpbar{height:9px;background:#0008;border-radius:4px;overflow:hidden;flex:1}
+  #hpfill{height:100%;width:100%}
+  #arms .row{display:flex;gap:10px;align-items:center;justify-content:center}
+  #gunname{font-weight:700;color:#ffcf6b;text-transform:uppercase;letter-spacing:.06em}
+  #ammo b{font:700 22px "Impact","Arial Narrow",sans-serif;color:#fff}
+  #ammo b.dry{color:#ff4034}
+  #reloadbar{height:3px;width:0;background:#ffcf6b}
+  #slots{font-size:11px;color:#8a8577;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  #slots .on{color:#fff}
+  #hurt{position:fixed;inset:0;pointer-events:none;opacity:0;box-shadow:inset 0 0 120px 40px #d01808}
+  #guns{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:14px 18px;display:none;width:min(460px,90vw);max-height:88vh;overflow:auto;z-index:2}
+  #guns h2{margin:0;font:700 24px "Impact","Arial Narrow",sans-serif;letter-spacing:.04em;color:#ffcf6b}
+  #guns p{margin:4px 0 8px;color:#9a9484;font-size:13px}
+  #guns button{display:flex;width:100%;justify-content:space-between;gap:16px;margin:3px 0;padding:6px 10px;font:inherit;text-align:left;color:#e8e4da;
+               background:#1d212b;border:1px solid #3a3f4c;border-radius:4px;cursor:pointer}
+  #guns button small{display:block;color:#9a9484;font-size:11px}
+  #guns button:hover:not(:disabled){background:#2a3040;border-color:#ffcf6b}
+  #guns button:disabled{opacity:.45;cursor:default}
+  #guns button.own{border-color:#7dde6a}
   #touch{display:none}
   #stick{position:fixed;left:24px;bottom:24px;width:120px;height:120px;border-radius:50%;border:2px solid #ffffff30}
   .tbtn{position:fixed;right:24px;width:72px;height:72px;border-radius:50%;background:#ffcf6b33;border:2px solid #ffcf6b88;color:#ffe9b8;font:700 15px system-ui}
@@ -97,6 +119,11 @@
 <div id="race" class="panel"><div id="racearrow">▲</div><div><div class="t" id="racet">street race</div><div id="racetxt"></div></div></div>
 <div id="chase" class="panel"><div class="t">🚨 <span id="chasen">a police car</span> after you</div><div id="chasetxt"></div></div>
 </div>
+<div id="hurt"></div>
+<div id="arms" class="panel"><div class="row"><span>♥</span><div class="hpbar"><div id="hpfill"></div></div><span id="hpnum">100</span></div>
+  <div class="row"><span id="gunname">Fists</span><span id="ammo"></span></div><div id="reloadbar"></div><div id="slots"></div></div>
+<div id="guns" class="panel"><h2>UNDER DALE'S COUNTER</h2><p>"One magazine each. I don't do ammunition — nobody does. Look for crates."</p><div id="gunlist"></div>
+  <p style="margin:10px 0 0">Number keys buy · <b>1–7</b> switch · <b>Esc</b> closes</p></div>
 <div id="speedo"><div id="kmh">0</div><div class="track"><div id="bar"></div></div></div>
 <div id="board" class="panel"><h3>Biggest takes</h3><div id="rows"></div></div>
 <div id="feed"></div>
@@ -105,6 +132,7 @@
 <div id="chat"><input id="chatin" maxlength="120" placeholder="say something to everyone nearby…"></div>
 <div id="help">WASD walk · drag to look · <b>Space</b> hustle · <b>F</b> get in / out<br>
   in a car: <b>W</b> gas · <b>S</b> brake / reverse · <b>A/D</b> steer · <b>Space</b> handbrake · <b>H</b> horn · <b>R</b> Dale's run<br>
+  on foot: <b>1–7</b> weapon · <b>click</b> fire (right-drag looks) · <b>Shift/Z</b> zoom · <b>R</b> reload · <b>C</b> guns<br>
   <b>G</b> enter a street race · <b>T</b> tip off the police · <b>E</b> hustle · <b>B</b> Dale's lot · <b>Enter</b> talk · <b>V</b> camera · <b>M</b> map · <b>N</b> sound · <a href="2d.html" id="to2d">2D view</a></div>
 <canvas id="mini"></canvas>
 <div id="lot" class="panel"><h2>DALE'S LOT</h2><p>"Cash only, no questions. I'll have it waiting at the kerb."</p><div id="cars"></div>
@@ -113,7 +141,10 @@
   <button class="tbtn" id="tlot" style="bottom:192px;width:56px;height:56px;right:32px">LOT</button>
   <button class="tbtn" id="thorn" style="bottom:28px;right:110px;width:56px;height:56px">HORN</button>
   <button class="tbtn" id="trun" style="bottom:100px;right:110px;width:56px;height:56px">RUN</button>
-  <button class="tbtn" id="trace" style="bottom:172px;right:110px;width:56px;height:56px">RACE</button></div>
+  <button class="tbtn" id="trace" style="bottom:172px;right:110px;width:56px;height:56px">RACE</button>
+  <button class="tbtn" id="tfire" style="bottom:264px;width:72px;height:72px;border-color:#ff6b5a">FIRE</button>
+  <button class="tbtn" id="tgun" style="bottom:244px;right:110px;width:56px;height:56px">GUN</button>
+  <button class="tbtn" id="tshop" style="bottom:316px;right:110px;width:56px;height:56px">GUNS</button></div>
 <div id="join"><form id="jf">
   <h1>OUT ON PAROLE<span>ONLINE</span></h1>
   <p>Day three. You're out, you're broke, and the whole city is out here with you.<br>
@@ -124,6 +155,7 @@
   <div class="keys">WASD walk · drag the mouse to look around · Space hustle · F get in or out of your car · B buy a car<br>
     in the car: W gas · S brake · A/D steer · Space handbrake · H horn · R take a run for Dale<br>
     three stars brings the police · Clean Slate's booths (pink on the map) spray the heat off · T tips the police off about someone hot<br>
+    on foot: C buys a gun · 1–7 switch · click fires · right-drag looks · Shift or Z zooms · R reloads · ammo only from crates and knockouts<br>
     every couple of minutes there's a street race: pull up at the chequered beam in your car and press G</div>
   <div class="credit">The city, the cars and the sounds come from <a href="https://github.com/shaydex-codes/outonparole" target="_blank" rel="noopener">Out on Parole</a> by shaydex.
     Sounds: Kenney and OpenGameArt contributors (CC0). 3D: <a href="https://threejs.org" target="_blank" rel="noopener">three.js</a> (MIT).

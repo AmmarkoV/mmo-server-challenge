@@ -35,6 +35,11 @@ WebGL, and anyone who prefers the map view, can use `/2d.html`.
 | **B** | Dale's lot: buy a car, number keys pick one |
 | **T** | tip the police off about the nearest player within 150 units who has a star or more (their name tag says so) |
 | **G** | enter the street race, at its start line in your car (again to pull out before the start) |
+| **C** | Dale's counter: buy a gun, number keys pick one |
+| **1–7** | take a weapon in hand (fists, pistol, SMG, shotgun, rifle, sniper, launcher) |
+| **click** | fire, on foot (hold for the automatics). With a gun out, **drag the right button** to look; with fists, a click without dragging punches |
+| **Shift / Z** | zoom (hold) |
+| **R** | reload on foot (in a car it's Dale's run) |
 | **Enter** | say something to everyone within 150 units |
 | **M** | the whole city · **N** sound on/off |
 | **Phones** | thumb stick bottom-left (in a car: up is gas, down brakes, sideways steers), drag to look, hustle, car, lot, horn and run buttons bottom-right |
@@ -91,6 +96,39 @@ These are Out on Parole's own models. A car keeps to the asphalt, it cools your 
 sees what you drive. It handles like a car (see [Driving](#driving)): it pulls away, coasts, brakes, reverses slowly,
 turns tighter when it's slow, drifts on the handbrake and stops dead against a wall. **H** sounds the horn: everyone
 within 150 units hears it.
+
+**Weapons and health.** Everyone has 100 health, shown in a bar under their name. **C** opens Dale's counter. A gun is
+bought once, for cash, with **one magazine in it**, and nobody sells ammunition.
+
+| | price | damage | shots/s | magazine | reload | range | zoom | fire | |
+|---|---|---|---|---|---|---|---|---|---|
+| Fists | free | 8 | 2.5 | – | – | 16 | – | single | no ammunition |
+| Pistol | $150 | 20 | 3.3 | 8 | 1.2 s | 100 | 1.3× | single | hit scan, steady |
+| SMG | $500 | 9 | 10 | 24 | 2.0 s | 80 | 1.2× | automatic | hit scan, sprays wide |
+| Shotgun | $650 | 7 × 9 | 1.3 | 5 | 2.8 s | 60 | 1.2× | single | hit scan, brutal up close |
+| Rifle | $1,400 | 17 | 6.7 | 20 | 2.5 s | 130 | 2× | automatic | hit scan, accurate when zoomed |
+| Sniper | $2,000 | 100 | 0.33 | 4 | 6.0 s | 150 | 3× | single | hit scan, one-shot knockout, useless from the hip |
+| Launcher | $3,000 | 75 | 0.7 | 1 | 4.0 s | 150 | 1.5× | single | a rocket (220 units/s) you can dodge, with a blast that can catch you too |
+
+**Ammunition is scarce.** There are 32 ammo crates in the whole city, each back 90 seconds after someone takes it, in a
+new place. Walk over one with a gun and you get a few rounds for one of yours (from 1 rocket to 16 SMG rounds). You can
+carry two magazines' worth of spares (a few more for the smallest). Knock somebody out and you get half their spare
+rounds for the guns you also own.
+
+**Knockouts.** At 0 health you drop a quarter of your cash (never any of your take) in a gold bag where you fell.
+Anyone who walks over it in the next minute keeps it, whether or not they did the knocking out. `DEATH_DROP=N` makes it
+1/N (`1` all of it, `0` nothing). You then **wake
+up outside the hospital** at full health, on foot, with your heat gone. You stay connected. For 5 seconds you can't be
+hurt and can't shoot. New arrivals can't be hurt for 10 seconds, or until they shoot. Health creeps back after 10
+seconds without a hit. Every shot draws heat, so a firefight brings the police. Nothing is fired from a car, and a car
+takes half of what hits it. No weapon reaches past the 150 units a player can see. Hits are judged against where the
+target was on the tick the shooter was looking at (up to 7 ticks back).
+
+> **A rule to weigh before submitting.** The hospital wake-up is the one place where something other than the core
+> movement rule changes a position (`docs/CORE.md`: "only the map and the movement rule below decide where a player
+> is"). It only follows a knockout, which takes a player sending this game's own messages, so the load test's bots never
+> see it. A strict reading could still count it against the entry. It is all in `hospital_wake()` in `src/game.c`, and
+> removing its one call in `simulate()` leaves knocked-out players where they fell.
 
 **Dale's runs.** In a car, **R** gets you a package from Dale to drop off somewhere 1,200 to 2,800 units away, on a
 street, against the clock: the time it would take flat out along the streets, plus a third, plus ten seconds. A green
@@ -215,7 +253,7 @@ AmmarServer runs in API mode on `HTTP_PORT` (default `PORT + 1000`, so **8000**)
 | `GET /ws` (upgrade) | the game's WebSocket, handed to `src/ws.c` (see above) |
 | `GET /observatory` | a live heat map of where everyone is, the job, the leaderboard and the server's own numbers |
 | `GET /world.json` | a 100 × 100 density map, the job, the leaderboard |
-| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups, street races run and entries |
+| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups, street races run and entries, guns sold, shots, knockouts and ammo crates taken |
 | `GET /health` | `ok` |
 
 API mode answers every request from one event loop thread and one C callback (`src/http.c`). The files in `web/` are
@@ -340,7 +378,7 @@ HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game and ws://�
 `run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `HTTP_PORT` (`0` turns AmmarServer
 and with it the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
 `START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts
-at 0) and `RACE_COUNTDOWN` (seconds from a street race's announcement to its start, default 60). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
+at 0), `DEATH_DROP` (a knockout drops 1/N of the player's cash, default 4) and `RACE_COUNTDOWN` (seconds from a street race's announcement to its start, default 60). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
 checkout instead of the pinned commit; CI and the scoring box set neither.
 
 `run.sh` loads `terrain.txt` from this folder (`TERRAIN=/path` loads another, `TERRAIN=open` runs the open map).
@@ -358,9 +396,9 @@ The server refuses to start without a map, so it can never run a different world
 | C→S | `0xB4` | RACE | `u8` 1 enter the street race (in a car within 80 units of its start line, $50), 0 pull out before it starts (fee back). `REJECT(0xB4, 1)` no race taking entries, `2` not in a car at the start line, `3` not enough cash, `4` full (16 racers) |
 | C→S | `0xAC` | RUN | `u8` 1 take a run from Dale (or have the current one sent again), 0 call it off. `REJECT(0xAC, 1)` not in a car, or nowhere to send you from here |
 | S→C | `0xA3` | CHAT | `u32 fromId, str text`, to everyone within 150 units of the speaker |
-| S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 extra`, to everyone: `1` a bag of cash, `2` a car bought (`extra` = the car), `3` the job moved, `4` someone picked up by the police (`extra` = the cash they lost) |
+| S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 extra`, to everyone: `1` a bag of cash, `2` a car bought (`extra` = the car), `3` the job moved, `4` someone picked up by the police (`extra` = the cash they lost), `5` someone knocked out who lost $250 or more |
 | S→C | `0xA5` | BOARD | `u8 n, n × (u32 id, u64 balance, str name)`, to everyone every 5 s and on join |
-| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you, 9 a race fee paid or given back, 10 race prize money |
+| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you, 9 a race fee paid or given back, 10 race prize money, 11 bought a gun, 12 a knockout, 13 picked dropped cash up |
 | S→C | `0xA7` | RUN | `u8 state, f32 x, f32 y, u32 dueTick, u32 pay` to the player: `state` 0 called off, 1 on (where to, by when, the base pay), 2 delivered (`pay` with the time bonus), 3 too late |
 | S→C | `0xA9` | HORN | `u32 id`, to everyone within 150 units of the car (the driver too) |
 | S→C | `0xAD` | COPS | `u8 n, n × (u16 id, f32 x, f32 y, u8 heading, u8 state)`: the police cars within 450 units, every tick, unreliable, after STATE and before TICK_END. `heading` is 256ths of a turn; `state` 1 chasing, 2 driving off, plus `0x80` when it's after you. Police cars are not players: they never appear in STATE |
@@ -369,6 +407,14 @@ The server refuses to start without a map, so it can never run a different world
 | S→C | `0xB3` | TIP | `u8 what, u32 id, u32 amount`: `1` id called the police on you, `2` your tip about id went in, `3` the police picked id up and `amount` is your bounty |
 | S→C | `0xB5` | RACE | `u8 state, u32 race, u32 startTick, u32 endTick, u16 fee, u16 purse, u8 entrants, u8 n, n × (f32 x, f32 y), u8 m, m × (u32 id, u32 ticks, u32 prize, str name)`, to everyone, and on join while one is on. `state` 1 taking entries (sent again as entrants change), 2 started, 3 over. The points are the start line, the checkpoints and the finish. The results (finishing order, time from the start, prize) come only when it's over |
 | S→C | `0xB6` | RACER | `u8 what, u8 next, u8 place, u32 ticks, u32 amount` to a racer: `what` 1 entered, 2 pulled out, 3 go, 4 through a checkpoint (`next` is the next point), 5 finished (`place`, `ticks` since the start), 6 out of the race (out of the car, or out of time), 7 scratched (not at the line when it went; `amount` back), 8 prize money (`amount`) |
+| C→S | `0xB7` | SHOOT | `u8 zoomed, f32 angle, u32 seenTick`: one shot or punch. `REJECT(0xB7, 1)` in a car, `2` just knocked out, `3` empty with no spares. Too soon after the last one is ignored |
+| C→S | `0xB8` | WEAPON | `u8 weapon` (0 fists … 6 launcher): take it in hand |
+| C→S | `0xB9` | RELOAD | empty |
+| C→S | `0xBA` | ARMS | `u8 weapon`: buy it. `REJECT(0xBA, 1)` no such weapon, `2` not enough cash, `3` you have it |
+| S→C | `0xBB` | ARMS | `u8 weapon, u8 owned, u8 reloadTicks, u8 why, 7 × (u8 magazine, u8 spare)` to the player on change |
+| S→C | `0xBC` | HEALTH | `u32 id, u8 hp, u8 what, u32 by` to everyone with `id` in view, and when a hurt player comes into view: `what` 0 how it stands, 1 hit, 2 knocked out |
+| S→C | `0xBD` | SHOT | `u32 id, u8 weapon, f32 x, f32 y, f32 ex, f32 ey` to everyone within 150 units of the shooter, unreliable; `weapon` 7 is an explosion at `(ex, ey)` |
+| S→C | `0xBE` | ORDNANCE | `u8 n, n × (u8 kind, u16 id, f32 x, f32 y)`: ammo crates (`kind` 1, twice a second), rockets (2, every tick) and dropped cash (3, twice a second) within 450 units, unreliable |
 | S→C | `0xAE` | CHASE | `u8 what, u8 cars, u8 seen, u8 secondsLeft` to the player they're after: `what` 1 after you (every half second; `seen` 1 when one has eyes on you, `secondsLeft` until they give up), 2 you lost them, 3 picked up |
 
 **`flags` byte** (STATE and TICK_END): bits 0–2 are the jacket colour on foot, or the car model − 1 when driving.

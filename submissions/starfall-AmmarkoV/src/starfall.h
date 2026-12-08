@@ -98,6 +98,41 @@
 #define C_TIP           0xB0            /* u32 id : tip the police off about a player near you with stars  */
 #define C_RACE          0xB4            /* u8 1 enter the street race ( at its start line , in a car ) , 0 pull out */
 
+#define C_SHOOT         0xB7            /* u8 zoomed , f32 angle , u32 seenTick : one shot ( or swing )       */
+#define C_WEAPON        0xB8            /* u8 weapon : take it in hand ( 0 = fists )                           */
+#define C_RELOAD        0xB9            /* ( empty )                                                           */
+#define C_ARMS          0xBA            /* u8 weapon : buy it ( once : ammunition is never sold )              */
+#define S_ARMS          0xBB            /* u8 weapon , u8 owned , u8 reloadTicks , u8 why , 7 x ( u8 mag , u8 spare ) : to the player */
+#define S_HEALTH        0xBC            /* u32 id , u8 hp , u8 what , u32 by : to everyone who has id in view   */
+#define S_SHOT          0xBD            /* u32 id , u8 weapon , f32 x , f32 y , f32 ex , f32 ey : to everyone near the shooter */
+#define S_ORDNANCE      0xBE            /* u8 n , n x ( u8 kind , u16 id , f32 x , f32 y ) : ammo crates , rockets and dropped cash near you */
+
+#define WEAPONS         7               /* 0 fists , 1 pistol , 2 SMG , 3 shotgun , 4 rifle , 5 sniper , 6 launcher */
+#define HP_MAX          100
+#define HEALTH_HURT     1               /* S_HEALTH what : hit by `by`                                  */
+#define HEALTH_DOWN     2               /* knocked out by `by` : hp is full again , protected a while   */
+#define HEALTH_NOW      0               /* how it stands ( coming into view , or healing )              */
+#define ARMS_JOIN       0               /* S_ARMS why */
+#define ARMS_BOUGHT     1
+#define ARMS_FIRED      2
+#define ARMS_RELOAD     3               /* reloading ( reloadTicks to go ) , or done ( 0 )              */
+#define ARMS_SWITCH     4
+#define ARMS_CRATE      5               /* rounds out of a crate                                        */
+#define ARMS_LOOT       6               /* rounds off somebody you knocked out , or lost to them        */
+#define ARMS_NO_SUCH    1               /* REJECT( C_ARMS , reason ) */
+#define ARMS_NO_CASH    2
+#define ARMS_OWNED      3
+#define SHOOT_IN_CAR    1               /* REJECT( C_SHOOT , reason ) */
+#define SHOOT_DOWN      2
+#define SHOOT_EMPTY     3
+#define ORD_CRATE       1
+#define ORD_ROCKET      2
+#define ORD_CASH        3
+#define WALLET_GUN      11              /* bought a weapon */
+#define WALLET_KO       12              /* knocked somebody out , or got knocked out */
+#define WALLET_PICKUP   13              /* picked dropped cash up */
+#define FEED_KNOCKOUT   5               /* somebody lost a lot to a knockout : extra = the cash */
+
 #define S_CHAT          0xA3            /* u32 fromId , str text : to everyone within 150 of the speaker  */
 #define S_FEED          0xA4            /* u8 type , u32 id , str name , u16 extra : to everyone          */
 #define S_BOARD         0xA5            /* u8 n , n x ( u32 id , u64 balance , str name ) : every 5 s     */
@@ -299,7 +334,11 @@ enum
   EV_HORN,
   EV_RUN,
   EV_TIP,
-  EV_RACE
+  EV_RACE,
+  EV_SHOOT,
+  EV_WEAPON,
+  EV_RELOAD,
+  EV_ARMS
 };
 
 struct event
@@ -367,6 +406,7 @@ static inline int terrain_allows(uint32_t cell,unsigned layer) { return (layer<4
 /* ------------------------------------------------------------------ the world ( game.c ) */
 int game_run(uint64_t seed,unsigned int workers);
 extern uint32_t gameStartCash;       /* the cash a new player starts with : START_CASH , 0 by default */
+extern uint32_t gameDeathDrop;       /* a knockout drops cash/N where they fell : DEATH_DROP , 4 by default */
 extern uint32_t raceCountdownSecs;   /* announcement to start of a street race : RACE_COUNTDOWN */
 
 /* What the HTTP side shows ( http.c ) : the tick thread publishes it once a second. */
@@ -379,7 +419,7 @@ struct world_snapshot
   double avgTickMs,worstTickMs,avgFanoutMs;
   uint32_t lateTicks;
   double mbOutPerSec,bytesPerPlayerPerSec;
-  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties,races,racers;
+  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties,races,racers,shots,knockouts,cratesTaken,guns;
   uint32_t driving,cops;
   uint32_t boardCount;
   struct { uint32_t id; uint64_t balance; char name[NAME_MAX_BYTES+1]; } board[BOARD_SIZE];

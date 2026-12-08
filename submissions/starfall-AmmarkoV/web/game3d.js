@@ -605,6 +605,92 @@ function predict(now){
   const fr=clamp(target-end,0,1);return [x+(pb[0]-x)*fr,y+(pb[1]-y)*fr];
 }
 
+// ---------------------------------------------------------------- weapons
+// The server decides every hit ( src/game.c : weapons , health and ammunition ). This sends where you aim , and shows
+// what comes back. The table's numbers are the server's ; interval is in ticks , range in units.
+const C_SHOOT=0xB7,C_WEAPON=0xB8,C_RELOAD=0xB9,C_ARMS=0xBA,S_ARMS=0xBB,S_HEALTH=0xBC,S_SHOT=0xBD,S_ORDNANCE=0xBE;
+const GUNS=[ // name , price , damage , interval , magazine , range , automatic , zoom , what it is
+  {n:"Fists",price:0,dmg:8,iv:8,mag:0,range:16,auto:false,zoom:1,note:"no ammunition , very close"},
+  {n:"Pistol",price:150,dmg:20,iv:6,mag:8,range:100,auto:false,zoom:1.3,note:"cheap , steady , hit scan"},
+  {n:"SMG",price:500,dmg:9,iv:2,mag:24,range:80,auto:true,zoom:1.2,note:"automatic , sprays wide , hit scan"},
+  {n:"Shotgun",price:650,dmg:"9×7",iv:16,mag:5,range:60,auto:false,zoom:1.2,note:"brutal up close , slow reload"},
+  {n:"Rifle",price:1400,dmg:17,iv:3,mag:20,range:130,auto:true,zoom:2,note:"automatic , accurate zoomed"},
+  {n:"Sniper",price:2000,dmg:100,iv:60,mag:4,range:150,auto:false,zoom:3,note:"one shot knockout , very slow"},
+  {n:"Launcher",price:3000,dmg:75,iv:30,mag:1,range:150,auto:false,zoom:1.5,note:"a rocket you can dodge , blast"}];
+let myWeapon=0,owned=1,reloadUntil=0,reloadLen=1,myHp=100,trigger=false,zoomed=false,nextFireAt=0,aimX=innerWidth/2,aimY=innerHeight/2,hurtAt=-1e9;
+const mags=new Array(7).fill(0),spares=new Array(7).fill(0),RELOAD_TICKS=[0,24,40,56,50,120,80];
+const hpOf=new Map(),koUntil=new Map(),ordnance=new Map(),tracers=[];
+const crateMat=new THREE.MeshLambertMaterial({color:0x4d6b2f,emissive:0x9bd14a,emissiveIntensity:0.45}),rocketMat=new THREE.MeshBasicMaterial({color:0xffb040});
+const crateGeo=new THREE.BoxGeometry(7,5,5),rocketGeo=new THREE.SphereGeometry(1.8,8,6);
+const cashMat=new THREE.MeshLambertMaterial({color:0xd9b23a,emissive:0xffd54a,emissiveIntensity:0.5}),cashGeo=new THREE.SphereGeometry(3,10,8);
+function gunshot(w,x,y){if(!actx||!soundOn)return;const d=Math.hypot(x-me.x,y-me.y),vol=0.5*clamp(1-d/260,0,1);if(vol<=0.01)return;
+  const len=w===7?0.6:w===5?0.3:w===3?0.25:0.1,t=actx.currentTime,buf=actx.createBuffer(1,Math.ceil(actx.sampleRate*len),actx.sampleRate),a=buf.getChannelData(0);
+  for(let i=0;i<a.length;i++)a[i]=(Math.random()*2-1)*Math.pow(1-i/a.length,3);
+  const s=actx.createBufferSource(),lp=actx.createBiquadFilter(),g=actx.createGain();s.buffer=buf;lp.type="lowpass";lp.frequency.value=[600,2600,3200,1400,2200,1800,700,500][w];
+  g.gain.value=vol;s.connect(lp);lp.connect(g);g.connect(master);s.start(t);}
+function tracer(x0,y0,x1,y1,w){const m=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x0,groundY(x0,y0)+7,y0),new THREE.Vector3(x1,groundY(x1,y1)+7,y1)]),
+    new THREE.LineBasicMaterial({color:w===5?0xbfe8ff:0xffe28a,transparent:true,fog:false}));scene.add(m);tracers.push({m,life:w===5?0.35:0.1,max:w===5?0.35:0.1});}
+// the way you're aiming : from you to where the pointer's ray crosses chest height
+const ray=new THREE.Raycaster(),ndc=new THREE.Vector2();
+function aimAngle(){ndc.set(aimX/innerWidth*2-1,-(aimY/innerHeight)*2+1);ray.setFromCamera(ndc,camera);
+  const o=ray.ray.origin,d=ray.ray.direction,h=(me.gy||0)+7,t=(h-o.y)/d.y;
+  if(t>0&&isFinite(t)){const x=o.x+d.x*t-me.x,y=o.z+d.z*t-me.y;if(Math.hypot(x,y)>2)return Math.atan2(y,x);}
+  return Math.atan2(d.z,d.x);}
+function nearestAngle(){let best=null,bd=GUNS[myWeapon].range;for(const o of others.values()){const d=Math.hypot(o.x-me.x,o.y-me.y);if(d<bd){bd=d;best=o;}}
+  return best?Math.atan2(best.y-me.y,best.x-me.x):me.ang;}
+function fire(angle){const now=performance.now(),g=GUNS[myWeapon];
+  if(layer!==0||now<nextFireAt||now<reloadUntil)return;
+  if(myWeapon&&!mags[myWeapon]){if(spares[myWeapon])send(frame(C_RELOAD,[]));else say("Empty. Find an ammo crate, or knock somebody out.",1800);nextFireAt=now+600;return;}
+  nextFireAt=now+g.iv*50;const a=angle??aimAngle();me.ang=a;
+  send(frame(C_SHOOT,[["u8",zoomed?1:0],["f32",a],["u32",Math.max(0,tick-2)]]));}
+function selectGun(w){if(!(owned&(1<<w))){say("You haven't got the "+GUNS[w].n.toLowerCase()+". Press C for the gun counter.",1800);return;}send(frame(C_WEAPON,[["u8",w]]));}
+function reload(){if(myWeapon&&mags[myWeapon]<GUNS[myWeapon].mag&&!spares[myWeapon])say("No spare rounds.",1200);else send(frame(C_RELOAD,[]));}
+function buyGun(w){if(w>=1&&w<GUNS.length&&!(owned&(1<<w)))send(frame(C_ARMS,[["u8",w]]));}
+function renderGuns(){let h="";for(let i=1;i<GUNS.length;i++){const g=GUNS[i],has=!!(owned&(1<<i));
+  h+=`<button data-gun="${i}" class="${has?"own":""}" ${has||cash<g.price?"disabled":""}><span>${i}. <b>${g.n}</b>${has?" (yours)":""}<small>${g.note}<br>damage ${g.dmg} · ${(20/g.iv).toFixed(1)}/s · mag ${g.mag} · reload ${(RELOAD_TICKS[i]/20).toFixed(1)} s · range ${g.range} · zoom ${g.zoom}×</small></span><span>$${g.price.toLocaleString()}</span></button>`;}
+  $("gunlist").innerHTML=h;}
+function toggleGuns(on){const el=$("guns");const show=on??el.style.display!=="block";el.style.display=show?"block":"none";if(show){toggleLot(false);renderGuns();play("ui",0.4);}}
+function onArms(dv,p){const was=spares.reduce((a,b)=>a+b,0),before=myWeapon;
+  myWeapon=dv.getUint8(p);owned=dv.getUint8(p+1);const left=dv.getUint8(p+2),why=dv.getUint8(p+3);
+  for(let i=0;i<7;i++){mags[i]=dv.getUint8(p+4+i*2);spares[i]=dv.getUint8(p+5+i*2);}
+  if(why===3||why===4||why===1){reloadUntil=performance.now()+left*50;reloadLen=Math.max(1,left*50);if(left)play("ui",0.3,0.7);}
+  const got=spares.reduce((a,b)=>a+b,0)-was;
+  if(why===1){big(GUNS[myWeapon].n.toUpperCase(),"one magazine in it · ammunition isn't sold","#ffcf6b",2600);play("cash",0.6,0.8);}
+  if(why===5){say("Ammo crate: +"+got+" rounds.",1800);play("pickup",0.7);}
+  if(why===6&&got>0){say("You took "+got+" rounds off them.",2000);}
+  if(myWeapon!==before){trigger=false;zoomed=false;}
+  cv.style.cursor=myWeapon?"crosshair":"";renderGuns();}
+function onHealth(dv,p){const id=dv.getUint32(p,true),hp=dv.getUint8(p+4),what=dv.getUint8(p+5),by=dv.getUint32(p+6,true),o=id===myId?me:others.get(id),now=performance.now();
+  if(id===myId){myHp=hp;if(what===1){hurtAt=now;shake=Math.max(shake,0.45);play("punch",0.6,1.1);}
+    if(what===2){big("KNOCKED OUT",(by?(names.get(by)||"somebody")+" got you":"your own rocket")+" · you wake up at the hospital","#ff4d4d",3600);play("punch",0.9,0.7);thud(0.8);trigger=false;zoomed=false;}}
+  else{hpOf.set(id,hp);if(what===2){koUntil.set(id,now+2500);if(by===myId)big("KNOCKOUT",(names.get(id)||"somebody")+" is off to hospital","#7dde6a",2400);}}
+  if(o&&what)burst(o.x,o.y,"#d8352a",what===2?30:6);}
+function onShot(dv,p){const id=dv.getUint32(p,true),w=dv.getUint8(p+4),x=dv.getFloat32(p+5,true),y=dv.getFloat32(p+9,true),ex=dv.getFloat32(p+13,true),ey=dv.getFloat32(p+17,true);
+  if(w===7){burst(ex,ey,"#ff9c3a",70);burst(ex,ey,"#ffe28a",30);gunshot(7,ex,ey);shake=Math.max(shake,clamp(1.2-Math.hypot(ex-me.x,ey-me.y)/150,0,1));return;}
+  const o=id===myId?me:others.get(id);if(o&&id!==myId)o.ang=Math.atan2(ey-y,ex-x);
+  gunshot(w,x,y);if(w===0){if(o)burst(ex,ey,"#cccccc",3);return;}
+  if(w!==6)tracer(o?o.x:x,o?o.y:y,ex,ey,w);burst(ex,ey,"#ffd27a",3);}
+function onOrdnance(dv,p){const n=dv.getUint8(p),now=performance.now();
+  for(let i=0,q=p+1;i<n;i++,q+=11){const kind=dv.getUint8(q),id=dv.getUint16(q+1,true),x=dv.getFloat32(q+3,true),y=dv.getFloat32(q+7,true),key=kind*65536+id;
+    let o=ordnance.get(key);if(!o){o={kind,m:new THREE.Mesh(kind===1?crateGeo:kind===2?rocketGeo:cashGeo,kind===1?crateMat:kind===2?rocketMat:cashMat)};scene.add(o.m);ordnance.set(key,o);}
+    o.x=x;o.y=y;o.until=now+(kind===2?150:700);o.m.position.set(x,groundY(x,y)+(kind===2?7:2.5),y);
+    if(kind===2)burst(x,y,"#999999",2);}}
+function updateArms(now,dt){
+  for(const [k,o] of ordnance){if(now>o.until){scene.remove(o.m);ordnance.delete(k);}else if(o.kind===1)o.m.rotation.y=now/900;}
+  for(let i=tracers.length-1;i>=0;i--){const t=tracers[i];t.life-=dt;t.m.material.opacity=clamp(t.life/t.max,0,1);
+    if(t.life<=0){scene.remove(t.m);t.m.geometry.dispose();t.m.material.dispose();tracers.splice(i,1);}}
+  if(joined&&trigger&&GUNS[myWeapon].auto)fire();
+  $("hurt").style.opacity=clamp(1-(now-hurtAt)/500,0,1)*0.8;
+  const el=$("arms");el.style.display=myId&&layer===0?"block":"none";
+  const g=GUNS[myWeapon],reloading=now<reloadUntil,t=myWeapon+":"+mags[myWeapon]+":"+spares[myWeapon]+":"+myHp+":"+owned+":"+reloading;
+  if(el.dataset.t!==t){el.dataset.t=t;
+    $("hpfill").style.width=myHp+"%";$("hpfill").style.background=hpColor(myHp);$("hpnum").textContent=myHp;
+    $("gunname").textContent=g.n;$("ammo").innerHTML=myWeapon?`<b class="${mags[myWeapon]?"":"dry"}">${mags[myWeapon]}</b> / ${spares[myWeapon]}${reloading?" · reloading":""}`:"";
+    let h="";for(let i=0;i<7;i++)if(owned&(1<<i))h+=`<span class="${i===myWeapon?"on":""}">${i+1} ${GUNS[i].n}</span>`;$("slots").innerHTML=h;}
+  $("reloadbar").style.width=reloading?(100-100*(reloadUntil-now)/reloadLen)+"%":"0";
+}
+function hpColor(h){return h>60?"#5fd04a":h>30?"#ffb020":"#ff4034";}
+
 // ---------------------------------------------------------------- driving
 // Every player moves at exactly 100 units/s or not at all ( the core rule ), so the car keeps a speed of its own
 // here and gets it across as a throttle : forward on some ticks , stopped on the others. Half speed is every other
@@ -685,6 +771,10 @@ function onFrame(op,dv,p,n){
     case S_WELCOME:{myId=dv.getUint32(p,true);const x=dv.getFloat32(p+8,true),y=dv.getFloat32(p+12,true);me.x=me.px=me.tx=x;me.y=me.py=me.ty=y;
       predReset(dv.getUint32(p+4,true),x,y);
       const [nm]=rstr(dv,p+16);names.set(myId,nm);big("DAY THREE","you're out. stay out.","#ffcf6b",2600);break;}
+    case S_ARMS:onArms(dv,p);break;
+    case S_HEALTH:onHealth(dv,p);break;
+    case S_SHOT:onShot(dv,p);break;
+    case S_ORDNANCE:onOrdnance(dv,p);break;
     case S_INFO:{const id=dv.getUint32(p,true);const [nm]=rstr(dv,p+4);names.set(id,nm);break;}
     case S_STATE:{const cnt=dv.getUint16(p+4,true);let q=p+6;
       for(let i=0;i<cnt;i++,q+=13){const id=dv.getUint32(q,true),x=dv.getFloat32(q+4,true),y=dv.getFloat32(q+8,true),f=dv.getUint8(q+12);
@@ -705,6 +795,8 @@ function onFrame(op,dv,p,n){
       else if(o===C_BUY&&r===2)say("Dale doesn't do credit. Not enough cash.");
       else if(o===C_TIP)say(r===3?"Give it a rest. One tip every 20 seconds.":r===2?"They're clean. Nothing to tell the police.":"They're not near enough to point out.");
       else if(o===C_RACE)say(r===1?"No race is taking entries right now.":r===3?"The entry's $"+(race?race.fee:50)+". You haven't got it.":r===4?"The race is full.":"Pull up at the start line, in your car, to enter.");
+      else if(o===C_ARMS)say(r===2?"Not enough cash for that.":"You've got one of those already.",1800);
+      else if(o===C_SHOOT){trigger=false;say(r===1?"Not from the car.":r===2?"Get your breath back first.":"Empty. Find an ammo crate, or knock somebody out.",1500);}
       else if(o===C_RUN)say(layer===1?"Nowhere to send you from here. Try out on the streets.":"Dale's runs are by car. Get in first (F).");break;}
     case S_RUN:{const st=dv.getUint8(p),x=dv.getFloat32(p+1,true),y=dv.getFloat32(p+5,true),due=dv.getUint32(p+9,true),pay=dv.getUint32(p+13,true);
       if(st===RUN_ON){const fresh=!run;run={x,y,due,pay,kind:districtAt(x,y)};
@@ -769,7 +861,8 @@ function onFrame(op,dv,p,n){
     case S_CHAT:{const id=dv.getUint32(p,true);const [t]=rstr(dv,p+4);
       const o=id===myId?me:others.get(id);if(o){o.bubble=t;o.bubbleUntil=now+6000;}break;}
     case S_FEED:{const type=dv.getUint8(p);const [nm,q]=rstr(dv,p+5);const extra=dv.getUint16(q,true);
-      if(type===1)feed("💰 "+nm+" just walked off with a BAG OF CASH");
+      if(type===5)feed("👊 "+nm+" was knocked out and lost $"+extra.toLocaleString());
+      else if(type===1)feed("💰 "+nm+" just walked off with a BAG OF CASH");
       else if(type===2&&CARS[extra])feed("🚗 "+nm+" drove a "+CARS[extra][0]+" off Dale's lot");
       else if(type===4)feed("🚨 "+nm+" got picked up by the police with $"+extra.toLocaleString()+" on them");
       else if(type===3)feed("📞 Word is there's a job going down in "+(jobKind?KIND_NAME[jobKind]:"the city")+".");break;}
@@ -782,10 +875,13 @@ function onFrame(op,dv,p,n){
       if(why===3){big("BUSTED","they took $"+lost.toLocaleString()+" off you","#ff4d4d",3200);play("punch",0.8);}
       if(why===5){big("PICKED UP","the police took $"+lost.toLocaleString()+" off you","#ff4d4d",3200);play("punch",0.9,0.8);thud(0.6);shake=Math.max(shake,0.8);}
       if(why===2){play("ui",0.7);if(car!==myCar)big("NEW WHEELS","a "+CARS[car][0]+", waiting at the kerb. F on a road to get in.","#7dde6a",2600);}
-      myCar=car;updateHud();renderLot();break;}
+      if(why===11){play("ui",0.7);}
+      if(why===12&&lost>0)say("You dropped $"+lost.toLocaleString()+".",2600);
+      if(why===13){say("+$"+(-lost).toLocaleString()+" picked up.",2600);play("cash",0.8);}
+      myCar=car;updateHud();renderLot();renderGuns();break;}
   }
 }
-function drop(id){const o=others.get(id);if(!o)return;if(o.obj)scene.remove(o.obj);if(o.el)o.el.remove();others.delete(id);}
+function drop(id){hpOf.delete(id);koUntil.delete(id);const o=others.get(id);if(!o)return;if(o.obj)scene.remove(o.obj);if(o.el)o.el.remove();others.delete(id);}
 
 // ---------------------------------------------------------------- HUD
 function esc(s){return s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
@@ -971,8 +1067,13 @@ addEventListener("keydown",e=>{
     else if(e.key==="Escape"){chatBox.style.display="none";chatIn.blur();}
     return;}
   const k=e.key.toLowerCase();
-  if(k==="escape"){toggleLot(false);showMap=false;return;}
+  if(k==="escape"){toggleLot(false);toggleGuns(false);showMap=false;return;}
+  if($("guns").style.display==="block"&&k>="1"&&k<="6"){buyGun(+k);return;}
   if($("lot").style.display==="block"&&k>="1"&&k<="8"){buy(+k);return;}
+  if($("lot").style.display!=="block"&&k>="1"&&k<="7"){selectGun(+k-1);return;}
+  if(k==="c"){toggleGuns();return;}
+  if(k==="r"&&layer===0){if(!e.repeat)reload();return;}
+  if(k==="z"||(k==="shift"&&layer===0)){zoomed=myWeapon>0;return;}
   if(k==="enter"){chatBox.style.display="block";chatIn.focus();keys.clear();e.preventDefault();return;}
   if(k===" "&&layer===1){keys.add(k);e.preventDefault();return;}   // the handbrake
   if(k===" "||k==="e"){hustle();e.preventDefault();return;}
@@ -981,20 +1082,27 @@ addEventListener("keydown",e=>{
   if(k==="t"){if(!e.repeat)tipOff();return;}
   if(k==="g"){if(!e.repeat)raceToggle();return;}
   if(k==="f"){if(!e.repeat)carToggle();return;}
-  if(k==="b"){toggleLot();return;}
+  if(k==="b"){toggleGuns(false);toggleLot();return;}
   if(k==="m"){showMap=!showMap;return;}
   if(k==="v"){camMode=camMode==="chase"?"top":"chase";say(camMode==="top"?"camera: overhead":"camera: behind you",1200);return;}
   if(k==="n"){soundOn=!soundOn;soundGain();say(soundOn?"sound on":"sound off",1200);return;}
   if(k==="q"){camYaw-=0.15;return;}
   keys.add(k);if(k.startsWith("arrow"))e.preventDefault();});
-addEventListener("keyup",e=>{keys.delete(e.key.toLowerCase());});
-addEventListener("blur",()=>{keys.clear();});
+addEventListener("keyup",e=>{const k=e.key.toLowerCase();if(k==="z"||k==="shift")zoomed=false;keys.delete(k);});
+addEventListener("blur",()=>{keys.clear();trigger=false;zoomed=false;});
 const cv=$("c");
 let dragX=0,dragY=0,dragId=null;
-cv.addEventListener("pointerdown",e=>{if(joined)audioInit();if(e.pointerType==="touch"&&e.target!==cv)return;dragging=true;dragId=e.pointerId;dragX=e.clientX;dragY=e.clientY;cv.setPointerCapture(e.pointerId);});
-cv.addEventListener("pointermove",e=>{if(!dragging||e.pointerId!==dragId)return;const dx=e.clientX-dragX,dy=e.clientY-dragY;dragX=e.clientX;dragY=e.clientY;
+let pressX=0,pressY=0;
+cv.addEventListener("contextmenu",e=>e.preventDefault());
+cv.addEventListener("pointerdown",e=>{if(joined)audioInit();if(e.pointerType==="touch"&&e.target!==cv)return;
+  if(e.pointerType==="mouse"){aimX=e.clientX;aimY=e.clientY;pressX=e.clientX;pressY=e.clientY;
+    if(e.button===0&&myWeapon&&layer===0&&joined){trigger=true;fire();return;}}
+  dragging=true;dragId=e.pointerId;dragX=e.clientX;dragY=e.clientY;cv.setPointerCapture(e.pointerId);});
+cv.addEventListener("pointermove",e=>{if(e.pointerType==="mouse"){aimX=e.clientX;aimY=e.clientY;}if(!dragging||e.pointerId!==dragId)return;const dx=e.clientX-dragX,dy=e.clientY-dragY;dragX=e.clientX;dragY=e.clientY;
   camYaw+=dx*0.0055;camPitch=clamp(camPitch+dy*0.004,0.08,1.35);lastDrag=performance.now();});
-cv.addEventListener("pointerup",e=>{if(e.pointerId===dragId){dragging=false;dragId=null;}});
+cv.addEventListener("pointerup",e=>{if(e.pointerType==="mouse"&&e.button===0){trigger=false;
+    if(joined&&!myWeapon&&layer===0&&Math.hypot(e.clientX-pressX,e.clientY-pressY)<5)fire();}
+  if(e.pointerId===dragId){dragging=false;dragId=null;}});
 addEventListener("wheel",e=>{camDist=clamp(camDist*(e.deltaY>0?1.1:0.9),30,420);},{passive:true});
 const stick=$("stick");
 if("ontouchstart" in window){$("touch").style.display="block";$("help").style.display="none";}
@@ -1007,6 +1115,10 @@ $("tcar").addEventListener("touchstart",e=>{carToggle();e.preventDefault();},{pa
 $("tlot").addEventListener("touchstart",e=>{toggleLot();e.preventDefault();},{passive:false});
 $("thorn").addEventListener("touchstart",e=>{audioInit();honk();e.preventDefault();},{passive:false});
 $("trun").addEventListener("touchstart",e=>{runToggle();e.preventDefault();},{passive:false});
+$("gunlist").addEventListener("click",e=>{const b=e.target.closest("button");if(b&&!b.disabled)buyGun(+b.dataset.gun);});
+$("tfire").addEventListener("touchstart",e=>{audioInit();trigger=false;fire(nearestAngle());e.preventDefault();},{passive:false});
+$("tgun").addEventListener("touchstart",e=>{for(let i=1;i<=7;i++){const w=(myWeapon+i)%7;if(owned&(1<<w)){selectGun(w);break;}}e.preventDefault();},{passive:false});
+$("tshop").addEventListener("touchstart",e=>{toggleGuns();e.preventDefault();},{passive:false});
 $("trace").addEventListener("touchstart",e=>{audioInit();raceToggle();e.preventDefault();},{passive:false});
 $("to2d").href="2d.html"+location.search;
 
@@ -1090,19 +1202,25 @@ function label(o,id,now,mine){
   if(mark>=1&&mark<=5)mk=`<span class="mk">${"★".repeat(mark)}</span>`;else if(mark===6)mk='<span class="mk busted">BUSTED</span>';else if(mark===7)mk='<span class="mk score">$</span>';
   const bb=(o.bubble&&now<o.bubbleUntil?`<span class="bb">${esc(o.bubble)}</span>`:"")+(o.hornUntil>now?'<span class="mk honk">HONK!</span>':"");
   const tip=!mine&&id===tipTarget&&now-lastTip>20000?'<span class="mk tip">T · tip off the police</span>':"";
-  const html=bb+mk+esc(names.get(id)||"")+tip;if(html!==o.html){o.el.innerHTML=html;o.html=html;}
+  const hp=mine?myHp:hpOf.get(id)??100;
+  if((koUntil.get(id)||0)>now)mk='<span class="mk busted">KNOCKED OUT</span>';
+  const bar=o.cop?"":`<span class="hp"><i style="width:${hp}%;background:${hpColor(hp)}"></i></span>`;
+  const html=bb+mk+esc(names.get(id)||"")+tip+bar;if(html!==o.html){o.el.innerHTML=html;o.html=html;}
   o.el.style.transform=`translate(${sx}px,${sy}px) translate(-50%,-100%) scale(${s})`;
 }
 // the camera behind the player , over whatever would stand between them
-let camEffPitch=camPitch,camEffDist=camDist;
+let camEffPitch=camPitch,camEffDist=camDist,zoomAhead=0;
 function blocked(tx,ty,tz,yaw,pitch,dist){if(!topAt)return 0;const hd=Math.cos(pitch),vd=Math.sin(pitch);
   for(let s=8;s<dist;s+=5){const x=tx-Math.cos(yaw)*hd*s,z=tz-Math.sin(yaw)*hd*s,cx=Math.floor(x/CELL),cz=Math.floor(z/CELL);
     if(cx<0||cz<0||cx>=GRID||cz>=GRID)return 0;if(topAt[cz*GRID+cx]>ty+vd*s-3)return s;}return 0;}
 function placeCamera(tx,ty,tz,dt,now){
-  if(camMode==="top"){const d=camDist*3.2;camera.position.set(tx,ty+d*0.9,tz+d*0.45);camera.lookAt(tx,ty,tz);return;}
+  const power=zoomed&&layer===0?GUNS[myWeapon].zoom:1,ahead=(power-1)*38;
+  zoomAhead+=(ahead-zoomAhead)*(1-Math.exp(-dt*10));
+  if(camMode==="top"){const d=camDist*3.2/Math.sqrt(power);camera.position.set(tx,ty+d*0.9,tz+d*0.45);camera.lookAt(tx,ty,tz);
+    if(Math.abs(camera.fov-55)>0.05){camera.fov=55;camera.updateProjectionMatrix();}return;}
   const driving=layer===1&&(me.flags&0x80);
   if(driving&&!dragging&&now-lastDrag>1500&&carV>8)camYaw=lerpAng(camYaw,carHeading+drift*0.5,1-Math.exp(-dt*3.2));
-  const fov=55+(driving?10*clamp(Math.abs(carV)/100,0,1):0);if(Math.abs(camera.fov-fov)>0.05){camera.fov+=(fov-camera.fov)*(1-Math.exp(-dt*3));camera.updateProjectionMatrix();}
+  const fov=(55+(driving?10*clamp(Math.abs(carV)/100,0,1):0))/power;if(Math.abs(camera.fov-fov)>0.05){camera.fov+=(fov-camera.fov)*(1-Math.exp(-dt*(power>1?9:5)));camera.updateProjectionMatrix();}
   // a building in the way : the least change that clears it , a little higher , a little closer , or both
   let pitch=camPitch,dist=camDist,best=1e9;
   for(let p=camPitch;p<=1.25;p+=0.07){const b=blocked(tx,ty,tz,camYaw,p,camDist),d=b?Math.max(14,b-6):camDist,cost=(camDist-d)+(p-camPitch)*70;
@@ -1110,7 +1228,7 @@ function placeCamera(tx,ty,tz,dt,now){
   const k=1-Math.exp(-dt*5);camEffPitch+=(pitch-camEffPitch)*k;camEffDist+=(dist-camEffDist)*(dist<camEffDist?Math.min(1,k*3):k);
   const hd=Math.cos(camEffPitch),vd=Math.sin(camEffPitch);
   camera.position.set(tx-Math.cos(camYaw)*hd*camEffDist,ty+vd*camEffDist+3,tz-Math.sin(camYaw)*hd*camEffDist);
-  camera.lookAt(tx,ty+4,tz);
+  camera.lookAt(tx+Math.cos(camYaw)*zoomAhead,ty+4,tz+Math.sin(camYaw)*zoomAhead);
   if(shake>0.01){const a=shake*shake*3;camera.position.x+=(Math.random()-.5)*a;camera.position.y+=(Math.random()-.5)*a;camera.position.z+=(Math.random()-.5)*a;}
   shake*=Math.exp(-dt*6);
 }
@@ -1130,6 +1248,8 @@ function drawMini(now){
     if(racing)for(let i=racer.next+1;i<race.pts.length;i++){g.fillStyle="#ffd84a66";g.fillRect(4+race.pts[i][0]*sc-2,4+race.pts[i][1]*sc-2,4,4);}
     for(const i of show){const [x,y]=race.pts[i],s=big?9:7,chq=i===0||i===race.pts.length-1;
       g.fillStyle=chq?(ph?"#fff":"#111"):"#ffd84a";g.fillRect(4+x*sc-s/2,4+y*sc-s/2,s,s);g.strokeStyle=chq?(ph?"#111":"#fff"):"#000";g.strokeRect(4+x*sc-s/2,4+y*sc-s/2,s,s);}}
+  g.fillStyle="#b6ff4a";for(const o of ordnance.values())if(o.kind===1)g.fillRect(4+o.x*sc-2,4+o.y*sc-2,big?5:4,big?5:4);
+  g.fillStyle="#ffd54a";for(const o of ordnance.values())if(o.kind===3)g.fillRect(4+o.x*sc-2,4+o.y*sc-2,big?5:4,big?5:4);
   if(run){g.fillStyle="#5dff8a";g.globalAlpha=0.6+0.4*Math.sin(now/150);g.beginPath();g.arc(4+run.x*sc,4+run.y*sc,big?6:4,0,7);g.fill();g.globalAlpha=1;}
   const px=4+me.x*sc,py=4+me.y*sc,a=camMode==="top"?-Math.PI/2:camYaw;
   g.fillStyle="#fff";g.save();g.translate(px,py);g.rotate(a);g.beginPath();g.moveTo(7,0);g.lineTo(-4,-4.5);g.lineTo(-2,0);g.lineTo(-4,4.5);g.fill();g.restore();
@@ -1161,7 +1281,7 @@ function loop(now){
   $("jobtxt").innerHTML=inJob?`<b style="color:#7dde6a">ON THE JOB</b> · triple cash · more heat`:`in ${jobKind?KIND_NAME[jobKind]:"the city"} · ${Math.round(d).toLocaleString()} units ${compass(dx,dy)}`;
   const rel=angDiff(Math.atan2(dy,dx),camMode==="top"?-Math.PI/2:camYaw);$("arrow").style.transform=`rotate(${rel}rad)`;$("arrow").style.opacity=inJob?0.3:1;
   stepCops(now,dt);
-  stepSparks(dt);stepSmoke(dt);carEffects(dt);updateRun(now);updateRace(now);updateSpeedo();updateChase(now);
+  stepSparks(dt);stepSmoke(dt);carEffects(dt);updateRun(now);updateRace(now);updateSpeedo();updateChase(now);updateArms(now,dt);
   drawMini(now);
   renderer.render(scene,camera);
   requestAnimationFrame(loop);
@@ -1182,6 +1302,10 @@ if(VIEW){ // synchronously , so the first frame is drawn before the page's load 
     if(nx)racer={in:true,on:true,next:nx};else if(Q.get("entered"))racer={in:true};}
   for(let i=0;i<+(Q.get("cops")||0);i++){const a=1+i*2.1,r=30+i*14,o=ent(VIEW[0]+Math.cos(a)*r,VIEW[1]+Math.sin(a)*r,0x80);
     o.cop=true;o.ang=o.heading=a+1.6;o.copState=1|(i===0?COP_YOURS:0);o.born=-1e9;o.seen=1e12;cops.set(500+i,o);}
+  if(Q.get("gun")){myWeapon=+Q.get("gun");owned=127;mags[myWeapon]=GUNS[myWeapon].mag;spares[myWeapon]=6;myHp=+(Q.get("hp")||64); // &gun=w [&hp=n] [&shop=1]
+    let i=0;for(const id of others.keys())hpOf.set(id,[100,72,45,18][i++%4]);const o=others.get(101);if(o)tracer(me.x,me.y,o.x,o.y,5),tracers[0].life=tracers[0].max=1e9;
+    onOrdnance(new DataView(Uint8Array.of(1,1,1,0,...new Uint8Array(new Float32Array([me.x+22,me.y-26]).buffer)).buffer),0);for(const c of ordnance.values())c.until=1e12;
+    if(Q.get("shop"))toggleGuns(true);}
   last=performance.now();loop(last);
 }else fetch("city.json").then(r=>r.json()).then(c=>{
   buildCity(c);jobKind=districtAt(hot.x,hot.y);

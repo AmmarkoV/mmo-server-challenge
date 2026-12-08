@@ -147,6 +147,22 @@ struct player
   uint8_t unlocked;                     /* layers this player has unlocked ( a car unlocks layer 1 ) */
   uint8_t nameLen;
   char name[NAME_MAX_BYTES+1];
+  /* weapons and health */
+  uint8_t hp;
+  uint8_t weapon;                       /* in hand */
+  uint8_t owned;                        /* bit per weapon ( fists always ) */
+  uint8_t mag[WEAPONS],spare[WEAPONS];
+  uint8_t shotWeapon,healthWhat;
+  uint32_t born;                        /* the tick they got where they are : joined , or woke in hospital */
+  uint32_t wakeAt;                      /* knocked out : off to hospital on this tick ( 0 = no ) */
+  uint32_t nextShot;                    /* may fire again from this tick */
+  uint32_t reloadDone;                  /* reloading till this tick ( 0 = not ) */
+  uint32_t lastHurt;
+  uint32_t downUntil;                   /* knocked out : can't be hurt , can't shoot */
+  uint32_t safeUntil;                   /* just arrived : can't be hurt until they shoot */
+  uint32_t healthTick,shotTick;         /* the tick ( +1 ) of the last change of health , and shot */
+  uint32_t healthBy;
+  float shotX,shotY;                    /* where that shot ended */
 };
 
 static uint32_t tick = 0;
@@ -193,6 +209,9 @@ static uint32_t statDriving = 0;
 #define GF_DUE  1                       /* this player's 5 Hz turn for the far ring */
 #define GF_CHAT 2                       /* said something this tick */
 #define GF_HORN 4                       /* sounded the horn this tick */
+#define GF_SHOT 8                       /* fired this tick */
+#define GF_HEALTH 16                    /* health changed this tick */
+#define GF_HURT 32                      /* below full health : said to whoever has them come into view */
 
 static uint32_t cellStart[GRID*GRID+1];
 static uint32_t cellFill[GRID*GRID];
@@ -284,6 +303,9 @@ static void pick_name(struct player * p,const struct event * e,uint32_t id)
   p->nameLen = (uint8_t) (n-s);
 }
 
+#define SPAWN_SAFE (10*TICK_HZ)
+static void put_arms(uint32_t slot,uint8_t why);
+
 /* ------------------------------------------------------------------ joining and leaving */
 static void pending_add(struct session * s)
 {
@@ -330,6 +352,10 @@ static void add_player(struct session * s,const struct event * e)
   p->chatIdx = -1;
   p->cash = gameStartCash;                          /* 0 , unless START_CASH says otherwise ( for trying the cars ) */
   pick_name(p,e,id);
+  p->hp = HP_MAX;
+  p->owned = 1;
+  p->born = tick;
+  p->safeUntil = tick+SPAWN_SAFE;
 
   /* Parolees walk out of a halfway house anywhere in the city , on foot : spawns are spread over the whole map ,
    * which keeps the crowds that do form around the job made of players who chose to go there. Never inside a
@@ -370,6 +396,7 @@ static void add_player(struct session * s,const struct event * e)
   put_hotspot(b);
   if (boardFrame.len) { buf_bytes(b,boardFrame.p,boardFrame.len); }
   put_wallet(slot,WALLET_JOIN);
+  put_arms(slot,ARMS_JOIN);
   if (shopsFrame.len) { buf_bytes(b,shopsFrame.p,shopsFrame.len); }
   if (raceFrame.len) { buf_bytes(b,raceFrame.p,raceFrame.len); }
   online++;
@@ -1388,6 +1415,480 @@ static void race_tick(void)
   if (still==0) { race_over(); }
 }
 
+/* ------------------------------------------------------------------ weapons , health and ammunition
+ * Weapons are bought once , for cash , with one magazine in them. Ammunition is never sold : it comes out of the
+ * few crates lying round the city , and off whoever you knock out. Like the police , all of it is the game's own :
+ * nothing here moves anybody , stops anybody or touches the take. A knockout costs a quarter of your cash and half
+ * your spare rounds , and then you're protected for a few seconds where you stand. No weapon reaches further than
+ * the 150 units a player can see. Every shot draws heat. Nothing is shot from a car , and a car takes half of
+ * whatever hits it. */
+struct weapon
+{
+  uint32_t price;
+  uint8_t damage , pellets , interval , mag , reload , crate;   /* interval and reload in ticks ; crate : rounds in one */
+  float range , spread , zoomSpread;                           /* spread : the half angle of the cone , radians */
+};
+static const struct weapon weapons[WEAPONS] =
+{ /* price  dmg pel int mag rel crate  range  spread  zoomed */
+  {     0 ,  8 , 1 ,  8 ,  0 ,  0 ,  0 ,  16.0f , 0.00f , 0.000f },     /* fists    */
+  {   150 , 20 , 1 ,  6 ,  8 , 24 ,  8 , 100.0f , 0.05f , 0.020f },     /* pistol   : cheap , steady          */
+  {   500 ,  9 , 1 ,  2 , 24 , 40 , 16 ,  80.0f , 0.14f , 0.090f },     /* SMG      : automatic , sprays      */
+  {   650 ,  9 , 7 , 16 ,  5 , 56 ,  4 ,  60.0f , 0.20f , 0.160f },     /* shotgun  : 63 point blank          */
+  {  1400 , 17 , 1 ,  3 , 20 , 50 , 10 , 130.0f , 0.08f , 0.018f },     /* rifle    : automatic , wants zoom  */
+  {  2000 ,100 , 1 , 60 ,  4 ,120 ,  2 , 150.0f , 0.22f , 0.002f },     /* sniper   : one shot , very slow    */
+  {  3000 , 75 , 1 , 30 ,  1 , 80 ,  1 , 150.0f , 0.03f , 0.010f }      /* launcher : a rocket you can dodge  */
+};
+#define SPARE_MAGS      2               /* spare rounds carried : this many magazines , no more */
+#define SWITCH_TICKS    8
+#define DOWN_TICKS      (5*TICK_HZ)
+#define HEAL_AFTER      (10*TICK_HZ)    /* health creeps back once nothing has hit you this long */
+#define HEAT_SHOT       6
+#define HEAT_HIT        12
+#define HEAT_KO         120
+#define HIT_FOOT        7.0f            /* how close a ray has to pass */
+#define HIT_CAR         13.0f
+#define HIST            8               /* ticks of positions kept : a shot is judged where the shooter saw you */
+#define MAX_CRATES      32
+#define CRATE_R         14.0f
+#define CRATE_BACK      (90*TICK_HZ)
+#define MAX_ROCKETS     64
+#define ROCKET_STEP     11.0f           /* 220 units/s : twice a runner */
+#define ROCKET_BLAST    30.0f
+#define ORD_VIEW        450.0f
+#define MAX_BAGS        64              /* cash lying about : the oldest goes when there's no room */
+#define BAG_TICKS       (60*TICK_HZ)    /* nobody picked it up : gone */
+
+static float histX[HIST][MAX_SLOTS],histY[HIST][MAX_SLOTS];
+struct crate { float x,y; uint32_t back; uint16_t id; };
+static struct crate crates[MAX_CRATES];
+struct rocket { float x,y,dx,dy,left; uint32_t slot,id; uint16_t oid; uint8_t on; };
+static struct rocket rockets[MAX_ROCKETS];
+static uint16_t nextOrdId = 1;
+struct bag { float x,y; uint32_t amount,until; uint16_t id; };         /* amount 0 : a free one */
+static struct bag bags[MAX_BAGS];
+static uint32_t nBags = 0;
+uint32_t gameDeathDrop = 4;             /* a knockout drops cash/N : DEATH_DROP , 0 = nothing */
+static uint64_t gunRng;                 /* its own stream , so USE rolls are not shifted */
+static uint64_t statShots = 0 , statKnockouts = 0 , statCrates = 0 , statGuns = 0;
+/* this tick's crates and rockets , packed once for every view */
+static uint32_t ordN = 0;
+static float ordX[MAX_CRATES+MAX_ROCKETS+MAX_BAGS],ordY[MAX_CRATES+MAX_ROCKETS+MAX_BAGS];
+static uint8_t ordRec[MAX_CRATES+MAX_ROCKETS+MAX_BAGS][11];     /* u8 kind , u16 id , f32 x , f32 y */
+
+static uint32_t spare_cap(unsigned w) { return (uint32_t) weapons[w].mag * SPARE_MAGS + ((weapons[w].mag<4) ? 2u : 0u); }
+
+static void put_arms(uint32_t slot,uint8_t why)
+{
+  const struct player * p = &players[slot];
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_ARMS);
+  buf_u8(b,p->weapon);
+  buf_u8(b,p->owned);
+  buf_u8(b,(uint8_t) ((p->reloadDone>tick) ? p->reloadDone-tick : 0));
+  buf_u8(b,why);
+  for (int w=0; w<WEAPONS; w++) { buf_u8(b,p->mag[w]); buf_u8(b,p->spare[w]); }
+  frame_end(b,a);
+}
+
+static void add_heat(struct player * p,uint32_t heat)
+{
+  p->heat += heat;
+  if (p->heat>=HEAT_BUST) { p->heat = HEAT_BUST-1; }       /* the police can bust you for it ; the gun alone doesn't */
+}
+
+static void on_arms(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  const unsigned w = e->u8;
+  if ( (w<1) || (w>=WEAPONS) ) { reject(slot,C_ARMS,ARMS_NO_SUCH); return; }
+  if (p->owned & (1u<<w)) { reject(slot,C_ARMS,ARMS_OWNED); return; }
+  if (p->cash<weapons[w].price) { reject(slot,C_ARMS,ARMS_NO_CASH); return; }
+  p->cash -= weapons[w].price;
+  p->owned |= (uint8_t) (1u<<w);
+  p->mag[w] = weapons[w].mag;                              /* one magazine , and that's the lot */
+  p->weapon = (uint8_t) w;
+  p->reloadDone = 0;
+  p->nextShot = tick+SWITCH_TICKS;
+  statGuns++;
+  put_arms(slot,ARMS_BOUGHT);
+  put_wallet(slot,WALLET_GUN);
+}
+
+static void on_weapon(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  const unsigned w = e->u8;
+  if ( (w>=WEAPONS) || (!(p->owned & (1u<<w))) || (w==p->weapon) ) { return; }
+  p->weapon = (uint8_t) w;
+  p->reloadDone = 0;                                       /* switching drops the reload */
+  if (p->nextShot<tick+SWITCH_TICKS) { p->nextShot = tick+SWITCH_TICKS; }
+  put_arms(slot,ARMS_SWITCH);
+}
+
+static void on_reload(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  const unsigned w = p->weapon;
+  if ( (w==0) || p->reloadDone || (p->mag[w]>=weapons[w].mag) || (p->spare[w]==0) ) { return; }
+  p->reloadDone = tick+weapons[w].reload;
+  put_arms(slot,ARMS_RELOAD);
+}
+
+/* how far a shot gets from ( x , y ) along ( dx , dy ) before a building stops it */
+static float clear_run(float x,float y,float dx,float dy,float range)
+{
+  for (float t=4.0f; t<range; t+=4.0f)
+  {
+    const float px = x+dx*t , py = y+dy*t;
+    if ( (px<0.0f) || (py<0.0f) || (px>WORLD_SIZE) || (py>WORLD_SIZE) || (!walkable(px,py)) ) { return t; }
+  }
+  return range;
+}
+
+static void health_changed(struct player * p,uint8_t what,uint32_t by)
+{
+  /* two hits in one tick : a knockout is never overwritten by what follows it */
+  if ( (p->healthTick==tick+1) && (p->healthWhat==HEALTH_DOWN) ) { return; }
+  p->healthTick = tick+1;
+  p->healthWhat = what;
+  p->healthBy = by;
+}
+
+static void bag_drop(float x,float y,uint32_t amount)
+{
+  struct bag * b = &bags[0];
+  for (uint32_t i=0; i<MAX_BAGS; i++)
+  {
+    if (!bags[i].amount) { b = &bags[i]; break; }
+    if (bags[i].until<b->until) { b = &bags[i]; }
+  }
+  if (!b->amount) { nBags++; }
+  b->x = x; b->y = y; b->amount = amount; b->until = tick+BAG_TICKS; b->id = nextOrdId++;
+}
+
+static void knock_out(uint32_t q,uint32_t by)
+{
+  struct player * p = &players[q];
+  const uint32_t lost = gameDeathDrop ? p->cash/gameDeathDrop : 0;
+  p->cash -= lost;
+  if (lost) { bag_drop(xs[q],ys[q],lost); }             /* it stays where they fell , for whoever gets there */
+  p->hp = HP_MAX;
+  p->downUntil = tick+DOWN_TICKS;
+  p->wakeAt = tick+1;                   /* next tick , so everybody there is told first */
+  p->reloadDone = 0;
+  statKnockouts++;
+  health_changed(p,HEALTH_DOWN,(by==q) ? 0 : ids[by]);
+  if (by!=q)
+  {
+    struct player * k = &players[by];
+    add_heat(k,HEAT_KO);
+    /* half their spare rounds : yours , for the guns you have too ( the rest are gone ) */
+    for (int w=1; w<WEAPONS; w++)
+    {
+      const uint32_t take = (p->spare[w]+1u)/2u;
+      p->spare[w] = (uint8_t) (p->spare[w]-take);
+      if (k->owned & (1u<<w))
+      {
+        uint32_t has = k->spare[w]+take;
+        k->spare[w] = (uint8_t) ((has>spare_cap((unsigned) w)) ? spare_cap((unsigned) w) : has);
+      }
+    }
+    put_arms(by,ARMS_LOOT);
+    put_wallet(by,WALLET_KO);
+  }
+  put_arms(q,ARMS_LOOT);
+  put_wallet(q,WALLET_KO);
+  if (lost>=250) { put_feed(&bcast,FEED_KNOCKOUT,q,(uint16_t) ((lost>65535u) ? 65535u : lost)); }
+}
+
+/* Whoever is knocked out wakes up on the pavement outside the hospital ( the one building of kind H in city.json :
+ * cells 282-295 x 154-161 , its door facing south ) , on foot , with the police off their back.
+ *
+ * NOTE : this is the one place where something other than the core movement rule changes a position
+ * ( docs/CORE.md -> The world ). It only ever follows a knockout , and only players with weapons cause those , so
+ * the load test's bots , which never send an extension message , never see it. */
+#define HOSPITAL_X0     7060.0f
+#define HOSPITAL_X1     7390.0f
+#define HOSPITAL_Y0     4056.0f
+#define HOSPITAL_Y1     4096.0f
+static void hospital_wake(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  p->wakeAt = 0;
+  for (int t=0; t<32; t++)
+  {
+    const float x = HOSPITAL_X0 + (float) sm_f64(&gunRng)*(HOSPITAL_X1-HOSPITAL_X0);
+    const float y = HOSPITAL_Y0 + (float) sm_f64(&gunRng)*(HOSPITAL_Y1-HOSPITAL_Y0);
+    if (!walkable(x,y)) { continue; }
+    xs[slot] = x;
+    ys[slot] = y;
+    layers[slot] = LAYER_FOOT;
+    p->born = tick;                                         /* no shot is judged against where they were */
+    p->heat = 0;
+    p->tipUntil = 0;
+    if (p->chase) { chase_end(p->chase-1u,0); }
+    put_wallet(slot,WALLET_KO);
+    return;
+  }
+}
+
+static void hurt(uint32_t q,uint32_t by,uint32_t damage)
+{
+  struct player * p = &players[q];
+  if ( (tick<p->downUntil) || (tick<p->safeUntil) ) { return; }
+  if (layers[q]==LAYER_CAR) { damage = (damage+1)/2; }
+  if (damage==0) { return; }
+  p->lastHurt = tick;
+  if (damage>=p->hp) { knock_out(q,by); return; }
+  p->hp = (uint8_t) (p->hp-damage);
+  health_changed(p,HEALTH_HURT,ids[by]);
+}
+
+/* Everyone whose cell touches the box , from last tick's grid. The box is padded for how far they've moved since. */
+#define MAX_NEAR 4096
+static uint32_t near_players(float x0,float y0,float x1,float y1,uint32_t * out)
+{
+  const float pad = (float) HIST*STEP + HIT_CAR;
+  const uint32_t cx0 = cell_of(x0-pad) , cx1 = cell_of(x1+pad) , cy0 = cell_of(y0-pad) , cy1 = cell_of(y1+pad);
+  uint32_t n = 0;
+  for (uint32_t gy=cy0; gy<=cy1; gy++)
+  {
+    const uint32_t a = cellStart[gy*GRID+cx0] , b = cellStart[gy*GRID+cx1+1];
+    for (uint32_t k=a; (k<b) && (n<MAX_NEAR); k++)
+    {
+      const uint32_t q = gSlot[k];
+      if (alive[q] && (ids[q]==gId[k])) { out[n++] = q; }
+    }
+  }
+  return n;
+}
+
+static void rocket_blast(struct rocket * r)
+{
+  r->on = 0;
+  if ( (!alive[r->slot]) || (ids[r->slot]!=r->id) ) { return; }     /* whoever fired it has gone */
+  uint32_t near[MAX_NEAR];
+  const uint32_t n = near_players(r->x-ROCKET_BLAST,r->y-ROCKET_BLAST,r->x+ROCKET_BLAST,r->y+ROCKET_BLAST,near);
+  for (uint32_t i=0; i<n; i++)
+  {
+    const uint32_t q = near[i];
+    const float dx = xs[q]-r->x , dy = ys[q]-r->y , d = sqrtf(dx*dx+dy*dy);
+    if (d>ROCKET_BLAST) { continue; }
+    if ( (d>1.0f) && (clear_run(r->x,r->y,dx/d,dy/d,d)<d) ) { continue; }   /* behind a wall */
+    uint32_t damage = (uint32_t) ((float) weapons[6].damage * (1.0f - 0.7f*d/ROCKET_BLAST));
+    if (q==r->slot) { damage /= 2; }
+    hurt(q,r->slot,damage);
+  }
+  struct player * p = &players[r->slot];                    /* seen as a shot of no length : the bang */
+  p->shotTick = tick+1;
+  p->shotWeapon = WEAPONS;                                  /* WEAPONS in S_SHOT : an explosion at ( ex , ey ) */
+  p->shotX = r->x;
+  p->shotY = r->y;
+}
+
+static void on_shoot(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  const unsigned w = p->weapon;
+  const struct weapon * g = &weapons[w];
+  if (layers[slot]==LAYER_CAR) { reject(slot,C_SHOOT,SHOOT_IN_CAR); return; }
+  if (tick<p->downUntil) { reject(slot,C_SHOOT,SHOOT_DOWN); return; }
+  if ( (!isfinite(e->dx)) || p->reloadDone ) { return; }
+  if (tick+1<p->nextShot) { return; }                       /* too soon ( a tick of network jitter is forgiven ) */
+  if (w && (p->mag[w]==0))
+  {
+    if (p->spare[w]) { on_reload(slot); } else { reject(slot,C_SHOOT,SHOOT_EMPTY); }
+    return;
+  }
+  p->nextShot = ((p->nextShot>tick) ? p->nextShot : tick) + g->interval;
+  p->safeUntil = 0;                                         /* start shooting and you can be shot */
+  if (w) { p->mag[w]--; statShots++; add_heat(p,HEAT_SHOT); }
+
+  const float x = xs[slot] , y = ys[slot] , aim = e->dx;
+  uint32_t near[MAX_NEAR];
+  const uint32_t n = near_players(x-g->range,y-g->range,x+g->range,y+g->range,near);
+  /* where they stood on the tick the shooter was looking at , no further back than the history */
+  uint32_t seen = e->seq;
+  if ( (int32_t) (tick-seen)<1 ) { seen = tick-1; }
+  if ( tick-seen>HIST-1 ) { seen = tick-(HIST-1); }
+  if (tick<HIST) { seen = tick; }
+  const float spread = e->u8 ? g->zoomSpread : g->spread;
+  float endX = x , endY = y;
+  int landed = 0;
+
+  for (uint32_t pellet=0; pellet<g->pellets; pellet++)
+  {
+    const float a = aim + (float) (sm_f64(&gunRng)*2.0-1.0) * spread;
+    const float dx = cosf(a) , dy = sinf(a);
+    float reach = clear_run(x,y,dx,dy,g->range);
+    if (w==6)
+    {
+      for (uint32_t i=0; i<MAX_ROCKETS; i++)
+      {
+        struct rocket * r = &rockets[i];
+        if (r->on) { continue; }
+        r->on = 1; r->x = x; r->y = y; r->dx = dx; r->dy = dy; r->left = g->range; r->slot = slot; r->id = ids[slot];
+        r->oid = nextOrdId++;
+        break;
+      }
+      endX = x+dx*16.0f; endY = y+dy*16.0f;
+      break;
+    }
+    uint32_t hit = 0xFFFFFFFFu;
+    for (uint32_t i=0; i<n; i++)
+    {
+      const uint32_t q = near[i];
+      if (q==slot) { continue; }
+      float tx = xs[q] , ty = ys[q];
+      if ( (tick>=HIST) && ((int32_t) (seen-players[q].born)>0) ) { tx = histX[seen % HIST][q]; ty = histY[seen % HIST][q]; }
+      const float ex = tx-x , ey = ty-y , along = ex*dx+ey*dy;
+      const float r = (layers[q]==LAYER_CAR) ? HIT_CAR : HIT_FOOT;
+      if ( (along<0.0f) || (along>reach) ) { continue; }
+      const float side = ex*dy-ey*dx;
+      if (fabsf(side) > ((w==0) ? HIT_FOOT*2.0f : r)) { continue; }
+      reach = along;
+      hit = q;
+    }
+    endX = x+dx*reach; endY = y+dy*reach;
+    if (hit!=0xFFFFFFFFu) { hurt(hit,slot,g->damage); landed = 1; }
+  }
+  if (landed) { add_heat(p,HEAT_HIT); }
+  p->shotTick = tick+1;
+  p->shotWeapon = (uint8_t) w;
+  p->shotX = endX;
+  p->shotY = endY;
+  if (w) { put_arms(slot,ARMS_FIRED); put_wallet(slot,WALLET_HUSTLE); }
+}
+
+static void crate_place(struct crate * c)
+{
+  for (int t=0; t<256; t++)
+  {
+    const float x = (float) (250.0+sm_f64(&gunRng)*9500.0) , y = (float) (250.0+sm_f64(&gunRng)*9500.0);
+    if (!walkable(x,y)) { continue; }
+    c->x = x; c->y = y; c->back = 0; c->id = nextOrdId++;
+    return;
+  }
+  c->back = tick+CRATE_BACK;
+}
+
+/* a player with a gun on foot over a crate : rounds for one of their guns that has room */
+static void crate_check(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  for (uint32_t i=0; i<MAX_CRATES; i++)
+  {
+    struct crate * c = &crates[i];
+    if (c->back) { continue; }
+    const float dx = xs[slot]-c->x , dy = ys[slot]-c->y;
+    if (dx*dx+dy*dy>CRATE_R*CRATE_R) { continue; }
+    unsigned room[WEAPONS] , nRoom = 0;
+    for (unsigned w=1; w<WEAPONS; w++) { if ( (p->owned & (1u<<w)) && (p->spare[w]<spare_cap(w)) ) { room[nRoom++] = w; } }
+    if (nRoom==0) { return; }                               /* full up : it stays for somebody else */
+    const unsigned w = room[sm_next(&gunRng) % nRoom];
+    const uint32_t has = p->spare[w]+weapons[w].crate;
+    p->spare[w] = (uint8_t) ((has>spare_cap(w)) ? spare_cap(w) : has);
+    c->back = tick+CRATE_BACK;
+    statCrates++;
+    put_arms(slot,ARMS_CRATE);
+    return;
+  }
+}
+
+/* anyone on foot over a bag of cash takes it ( not the one who just dropped it : they're down ) */
+static void bag_check(uint32_t slot)
+{
+  for (uint32_t i=0; i<MAX_BAGS; i++)
+  {
+    struct bag * b = &bags[i];
+    if (!b->amount) { continue; }
+    const float dx = xs[slot]-b->x , dy = ys[slot]-b->y;
+    if (dx*dx+dy*dy>CRATE_R*CRATE_R) { continue; }
+    give_cash(slot,b->amount);
+    b->amount = 0;
+    nBags--;
+    put_wallet(slot,WALLET_PICKUP);
+    return;
+  }
+}
+
+/* every tick , for each player */
+static void arms_tick(uint32_t slot)
+{
+  struct player * p = &players[slot];
+  if ( p->reloadDone && (tick>=p->reloadDone) )
+  {
+    const unsigned w = p->weapon;
+    uint32_t n = (uint32_t) weapons[w].mag - p->mag[w];
+    if (n>p->spare[w]) { n = p->spare[w]; }
+    p->mag[w] = (uint8_t) (p->mag[w]+n);
+    p->spare[w] = (uint8_t) (p->spare[w]-n);
+    p->reloadDone = 0;
+    put_arms(slot,ARMS_RELOAD);
+  }
+  if ( (p->hp<HP_MAX) && (tick-p->lastHurt>=HEAL_AFTER) && (tick%10==0) )
+  {
+    p->hp++;
+    health_changed(p,HEALTH_NOW,0);
+  }
+  if ( (p->owned>1) && (layers[slot]==LAYER_FOOT) ) { crate_check(slot); }
+  if ( nBags && (layers[slot]==LAYER_FOOT) && (tick>=p->downUntil) ) { bag_check(slot); }
+}
+
+static void ord_push(uint8_t kind,uint16_t id,float x,float y)
+{
+  uint8_t * r = ordRec[ordN];
+  r[0] = kind;
+  wr_u16(r+1,id);
+  memcpy(r+3,&x,4);
+  memcpy(r+7,&y,4);
+  ordX[ordN] = x;
+  ordY[ordN] = y;
+  ordN++;
+}
+
+/* after everyone has moved : remember where , fly the rockets , and pack what there is to see */
+static void ordnance_tick(void)
+{
+  memcpy(histX[tick % HIST],xs,sizeof(float)*maxSlot);
+  memcpy(histY[tick % HIST],ys,sizeof(float)*maxSlot);
+  ordN = 0;
+  for (uint32_t i=0; i<MAX_ROCKETS; i++)
+  {
+    struct rocket * r = &rockets[i];
+    if (!r->on) { continue; }
+    uint32_t near[MAX_NEAR];
+    const uint32_t n = near_players(r->x-ROCKET_STEP,r->y-ROCKET_STEP,r->x+ROCKET_STEP,r->y+ROCKET_STEP,near);
+    for (float t=0.0f; (t<ROCKET_STEP) && r->on; t+=2.75f)
+    {
+      r->x += r->dx*2.75f; r->y += r->dy*2.75f; r->left -= 2.75f;
+      int bang = (r->left<=0.0f) || (r->x<0.0f) || (r->y<0.0f) || (r->x>WORLD_SIZE) || (r->y>WORLD_SIZE) || (!walkable(r->x,r->y));
+      for (uint32_t k=0; (k<n) && (!bang); k++)
+      {
+        const uint32_t q = near[k];
+        const float dx = xs[q]-r->x , dy = ys[q]-r->y;
+        if ( (q!=r->slot) && (dx*dx+dy*dy<=HIT_FOOT*HIT_FOOT) ) { bang = 1; }
+      }
+      if (bang) { rocket_blast(r); }
+    }
+    if (r->on) { ord_push(ORD_ROCKET,r->oid,r->x,r->y); }
+  }
+  /* crates don't move : twice a second is plenty */
+  for (uint32_t i=0; i<MAX_CRATES; i++)
+  {
+    struct crate * c = &crates[i];
+    if ( c->back && (tick>=c->back) ) { crate_place(c); }
+    if ( (!c->back) && (tick%10==0) ) { ord_push(ORD_CRATE,c->id,c->x,c->y); }
+  }
+  for (uint32_t i=0; i<MAX_BAGS; i++)
+  {
+    struct bag * b = &bags[i];
+    if (!b->amount) { continue; }
+    if (tick>=b->until) { b->amount = 0; nBags--; continue; }
+    if (tick%10==0) { ord_push(ORD_CASH,b->id,b->x,b->y); }
+  }
+}
+
 static void on_chat(uint32_t slot,const struct event * e)
 {
   struct player * p = &players[slot];
@@ -1444,6 +1945,10 @@ static void drain(void)
           case EV_RUN   : on_run((uint32_t) s->slot,e);   break;
           case EV_TIP   : on_tip((uint32_t) s->slot,e);   break;
           case EV_RACE  : on_race((uint32_t) s->slot,e);  break;
+          case EV_SHOOT  : on_shoot((uint32_t) s->slot,e);  break;
+          case EV_WEAPON : on_weapon((uint32_t) s->slot,e); break;
+          case EV_RELOAD : on_reload((uint32_t) s->slot);   break;
+          case EV_ARMS   : on_arms((uint32_t) s->slot,e);   break;
         }
         break;
     }
@@ -1499,11 +2004,13 @@ static void simulate(void)
   {
     if (!alive[s]) { continue; }
     struct player * p = &players[s];
+    if ( p->wakeAt && (tick>=p->wakeAt) ) { hospital_wake(s); }
     const int car = (layers[s]==LAYER_CAR);
     driving += (uint32_t) car;
     if ( (p->heat>0) && (car || coolFoot) && (!p->chase) ) { p->heat--; }  /* 4 times faster in a car , never in a chase */
     if (p->runDue) { check_run(s); }
     if (car) { shop_check(s); } else { p->inShop = 0; }
+    arms_tick(s);
     uint8_t f = car ? (uint8_t) (FLAG_DRIVING | ((p->car-1) & 7)) : (uint8_t) (ids[s] & 7);
     if (tick<p->hustlingUntil) { f |= FLAG_HUSTLING; }
     uint32_t mark = p->heat / HEAT_STAR;                        /* 0 - 5 stars */
@@ -1513,6 +2020,7 @@ static void simulate(void)
   }
   statDriving = driving;
   race_tick();
+  ordnance_tick();
 
   if (tick % 100==0) { update_board(); }
 }
@@ -1550,6 +2058,9 @@ static void build_grid(void)
     if (((tick+ids[s]) % FAR_EVERY)==0) { f |= GF_DUE; }
     if (players[s].chatIdx>=0) { f |= GF_CHAT; }
     if (players[s].hornTick==tick+1) { f |= GF_HORN; }
+    if (players[s].shotTick==tick+1) { f |= GF_SHOT; }
+    if (players[s].healthTick==tick+1) { f |= GF_HEALTH; }
+    if (players[s].hp<HP_MAX) { f |= GF_HURT; }
     gFl[k] = f;
     uint8_t * r = gRec[k];
     wr_u32(r,ids[s]);
@@ -1568,6 +2079,8 @@ struct wctx
   uint32_t * enters;                    /* slots that came into view */
   uint32_t * chatFrom;                  /* slots whose chat line this viewer hears */
   uint32_t * hornFrom;                  /* ids of the horns this viewer hears */
+  uint32_t * shotFrom;                  /* slots whose shot this viewer sees */
+  uint32_t * healthOf;                  /* slots whose health this viewer is told */
   uint32_t * candK;                     /* the AOI filter's survivors in one row : grid index ...  */
   float * candD2;                       /* ... and squared distance */
   struct tx * tx;
@@ -1588,7 +2101,7 @@ static void build_view(uint32_t v,struct wctx * w)
     uint64_t e = view->vis[i];
     w->stamp[e>>32] = was | (uint32_t) e;
   }
-  uint32_t nSends = 0 , nEnters = 0 , nChat = 0 , nHorn = 0;
+  uint32_t nSends = 0 , nEnters = 0 , nChat = 0 , nHorn = 0 , nShot = 0 , nHealth = 0;
   view->visNewCount = 0;
 
   const float vx = xs[v] , vy = ys[v];
@@ -1622,10 +2135,14 @@ static void build_view(uint32_t v,struct wctx * w)
       else if ( (d2<=NEAR*NEAR) || (f & GF_DUE) ) { w->sends[nSends++] = k; }
       if ( (f & GF_CHAT) && (d2<=AOI*AOI) ) { w->chatFrom[nChat++] = q; }
       if ( (f & GF_HORN) && (d2<=AOI*AOI) ) { w->hornFrom[nHorn++] = ids[q]; }
+      if ( (f & GF_SHOT) && (d2<=AOI*AOI) ) { w->shotFrom[nShot++] = q; }
+      if ( (f & GF_HEALTH) || ((!seen) && (f & GF_HURT)) ) { w->healthOf[nHealth++] = q; }
     }
   }
   if (players[v].chatIdx>=0) { w->chatFrom[nChat++] = v; }
   if (players[v].hornTick==tick+1) { w->hornFrom[nHorn++] = ids[v]; }
+  if (players[v].shotTick==tick+1) { w->shotFrom[nShot++] = v; }
+  if (players[v].healthTick==tick+1) { w->healthOf[nHealth++] = v; }
 
   struct buf * ev = &view->ev;
   if (bcast.len) { buf_bytes(ev,bcast.p,bcast.len); }
@@ -1679,6 +2196,19 @@ static void build_view(uint32_t v,struct wctx * w)
     frame_end(ev,a);
   }
 
+  for (uint32_t i=0; i<nHealth; i++)
+  {
+    const uint32_t q = w->healthOf[i];
+    const struct player * p = &players[q];
+    const int now = (p->healthTick==tick+1);
+    uint32_t a = frame_begin(ev,S_HEALTH);
+    buf_u32(ev,ids[q]);
+    buf_u8(ev,p->hp);
+    buf_u8(ev,now ? p->healthWhat : HEALTH_NOW);
+    buf_u32(ev,now ? p->healthBy : 0);
+    frame_end(ev,a);
+  }
+
   /* STATE : the packer cuts it to fit each datagram ; frames here only have to fit a u16 length */
   struct buf * un = &view->unrel;
   for (uint32_t i=0; i<nSends; )
@@ -1705,6 +2235,32 @@ static void build_view(uint32_t v,struct wctx * w)
       if (n==0) { at = frame_begin(un,S_COPS); buf_u8(un,0); }
       buf_bytes(un,copRec[i],11);
       buf_u8(un,(uint8_t) (copRec[i][11] | ((copAfter[i]==v) ? COP_YOURS : 0)));
+      n++;
+    }
+    if (n) { un->p[at+3] = (uint8_t) n; frame_end(un,at); }
+  }
+  /* shots ( to be seen and heard , so a lost one is no loss ) , ammo crates and rockets */
+  for (uint32_t i=0; i<nShot; i++)
+  {
+    const uint32_t q = w->shotFrom[i];
+    uint32_t a = frame_begin(un,S_SHOT);
+    buf_u32(un,ids[q]);
+    buf_u8(un,players[q].shotWeapon);
+    buf_f32(un,xs[q]);
+    buf_f32(un,ys[q]);
+    buf_f32(un,players[q].shotX);
+    buf_f32(un,players[q].shotY);
+    frame_end(un,a);
+  }
+  if (ordN)
+  {
+    uint32_t at = 0 , n = 0;
+    for (uint32_t i=0; i<ordN; i++)
+    {
+      const float dx = ordX[i]-vx , dy = ordY[i]-vy;
+      if (dx*dx+dy*dy>ORD_VIEW*ORD_VIEW) { continue; }
+      if (n==0) { at = frame_begin(un,S_ORDNANCE); buf_u8(un,0); }
+      buf_bytes(un,ordRec[i],11);
       n++;
     }
     if (n) { un->p[at+3] = (uint8_t) n; frame_end(un,at); }
@@ -1846,6 +2402,10 @@ static void publish(double avgTick,double worstTick,double avgFan,uint32_t late,
   s.bounties = statBounties;
   s.races = statRaces;
   s.racers = statRacers;
+  s.shots = statShots;
+  s.knockouts = statKnockouts;
+  s.cratesTaken = statCrates;
+  s.guns = statGuns;
   const float cellSize = WORLD_SIZE / DENSITY_GRID;
   for (uint32_t i=0; i<maxSlot; i++)
   {
@@ -1882,6 +2442,8 @@ int game_run(uint64_t seed,unsigned int workers)
   runRng = rng ^ 0x5DEECE66DULL;
   copRng = rng ^ 0x9E3779B97F4A7C15ULL;
   shops_init();
+  gunRng = rng ^ 0xA24BAED4963EE407ULL;
+  for (uint32_t i=0; i<MAX_CRATES; i++) { crate_place(&crates[i]); }
   raceRng = rng ^ 0xC2B2AE3D27D4EB4FULL;
   raceDist = (uint16_t *) malloc(sizeof(uint16_t)*GRID*GRID);
   raceQueue = (uint32_t *) malloc(sizeof(uint32_t)*GRID*GRID);
@@ -1898,10 +2460,12 @@ int game_run(uint64_t seed,unsigned int workers)
     w->enters   = (uint32_t *) malloc(sizeof(uint32_t)*MAX_SLOTS);
     w->chatFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
     w->hornFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
+    w->shotFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
+    w->healthOf = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
     w->candK    = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+SIMD_SLACK));
     w->candD2   = (float *) malloc(sizeof(float)*(MAX_SLOTS+SIMD_SLACK));
     w->tx       = tx_new();
-    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->chatFrom) || (!w->hornFrom) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
+    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->chatFrom) || (!w->hornFrom) || (!w->shotFrom) || (!w->healthOf) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
     if (i>0)
     {
       pthread_t th;

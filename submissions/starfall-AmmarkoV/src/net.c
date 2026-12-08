@@ -259,6 +259,28 @@ static int deliver(struct rx * r,struct session * s,const uint8_t * body,uint32_
         }
         break;
       }
+      case C_SHOOT :
+      {
+        if (plen==9)
+        {
+          struct event * e = push_event(r,EV_SHOOT,s);
+          e->u8  = pl[0];
+          e->dx  = rd_f32(pl+1);
+          e->seq = rd_u32(pl+5);
+        }
+        break;
+      }
+      case C_WEAPON :
+      case C_ARMS :
+      {
+        if (plen==1)
+        {
+          struct event * e = push_event(r,(op==C_ARMS) ? EV_ARMS : EV_WEAPON,s);
+          e->u8 = pl[0];
+        }
+        break;
+      }
+      case C_RELOAD : if (plen==0) { push_event(r,EV_RELOAD,s); } break;
       case C_TIP :
       {
         if (plen==4)
