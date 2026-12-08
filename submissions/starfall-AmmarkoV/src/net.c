@@ -250,6 +250,15 @@ static int deliver(struct rx * r,struct session * s,const uint8_t * body,uint32_
         }
         break;
       }
+      case C_RACE :
+      {
+        if (plen==1)
+        {
+          struct event * e = push_event(r,EV_RACE,s);
+          e->u8 = pl[0];
+        }
+        break;
+      }
       case C_TIP :
       {
         if (plen==4)

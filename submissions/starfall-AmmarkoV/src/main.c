@@ -11,6 +11,8 @@
  *   HTTP_PORT      AmmarServer : the browser client , its WebSocket ( /ws ) , the observatory and the JSON ,
  *                  default PORT+1000 ; 0 turns it off
  *   WEB_ROOT       the browser client's files AmmarServer serves , default web
+ *   START_CASH     cash every new player starts with , default 0 ( for trying the cars )
+ *   RACE_COUNTDOWN seconds from a street race's announcement to its start , default 60 ( 5 .. 600 )
  */
 #include "starfall.h"
 
@@ -40,6 +42,9 @@ int main(void)
   unsigned int workers = (unsigned int) env_u64("WORKERS",(cpus>0) ? (unsigned long long) cpus : 4);
   unsigned int httpPort = (unsigned int) env_u64("HTTP_PORT",port+1000);
   gameStartCash = (uint32_t) env_u64("START_CASH",0);   /* cash only : the core balance always starts at 0 */
+  raceCountdownSecs = (uint32_t) env_u64("RACE_COUNTDOWN",60);
+  if (raceCountdownSecs<5) { raceCountdownSecs = 5; }
+  if (raceCountdownSecs>600) { raceCountdownSecs = 600; }
   const char * webRoot = getenv("WEB_ROOT");
   if ( (webRoot==0) || (webRoot[0]==0) ) { webRoot = "web"; }
   const char * bind = getenv("BIND");

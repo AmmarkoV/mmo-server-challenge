@@ -10,12 +10,14 @@
 import * as THREE from "three";
 
 // ---------------------------------------------------------------- protocol
-const C_HELLO=0x01,C_MOVE=0x02,C_USE=0x03,C_LAYER=0x04,C_CHAT=0xA8,C_BUY=0xAA,C_HORN=0xAB,C_RUN=0xAC,C_TIP=0xB0;
+const C_HELLO=0x01,C_MOVE=0x02,C_USE=0x03,C_LAYER=0x04,C_CHAT=0xA8,C_BUY=0xAA,C_HORN=0xAB,C_RUN=0xAC,C_TIP=0xB0,C_RACE=0xB4;
 const S_WELCOME=0x81,S_STATE=0x82,S_LEAVE=0x83,S_INFO=0x84,S_RESULT=0x85,S_HOTSPOT=0x86,S_TICK_END=0x87,S_REJECT=0x88,
-      S_CHAT=0xA3,S_FEED=0xA4,S_BOARD=0xA5,S_WALLET=0xA6,S_RUN=0xA7,S_HORN=0xA9,S_COPS=0xAD,S_CHASE=0xAE,S_SHOPS=0xB1,S_SHOP=0xB2,S_TIP=0xB3;
+      S_CHAT=0xA3,S_FEED=0xA4,S_BOARD=0xA5,S_WALLET=0xA6,S_RUN=0xA7,S_HORN=0xA9,S_COPS=0xAD,S_CHASE=0xAE,S_SHOPS=0xB1,S_SHOP=0xB2,S_TIP=0xB3,S_RACE=0xB5,S_RACER=0xB6;
 const SHOP_DONE=1,SHOP_BROKE=2,SHOP_WATCHED=3,SHOP_CLEAN=4,TIP_SNITCHED=1,TIP_TAKEN=2,TIP_BOUNTY=3;
 const CHASE_ON=1,CHASE_LOST=2,CHASE_BUSTED=3,COP_YOURS=0x80;
 const RUN_OFF=0,RUN_ON=1,RUN_DONE=2,RUN_LATE=3;
+const RACE_OPEN=1,RACE_ON=2,RACE_OVER=3,RACE_START_R=80,
+      RACER_ENTERED=1,RACER_WITHDRAWN=2,RACER_GO=3,RACER_CHECKPOINT=4,RACER_FINISHED=5,RACER_DNF=6,RACER_SCRATCHED=7,RACER_PRIZE=8;
 const FINDS=[["loose change","#c9c3b3"],["a wallet","#b98f5a"],["a phone","#8ec9ff"],["a watch","#ffd98a"],
              ["a BRIEFCASE","#ff9de2"],["a BAG OF CASH","#7dde6a"]];
 const CARS=[null,// name , price , length , width , paint , height ( Out on Parole's own models )
@@ -91,6 +93,10 @@ function horn(x,y,mine){if(!actx)return;const d=Math.hypot(x-me.x,y-me.y),vol=(m
   const t=actx.currentTime,g=actx.createGain(),lp=actx.createBiquadFilter();lp.type="lowpass";lp.frequency.value=2200;
   g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol,t+0.015);g.gain.setValueAtTime(vol,t+0.33);g.gain.linearRampToValueAtTime(0,t+0.4);
   lp.connect(g);g.connect(master);for(const fr of [370,466]){const o=actx.createOscillator();o.type="square";o.frequency.value=fr;o.connect(lp);o.start(t);o.stop(t+0.42);}}
+
+// a race's countdown , checkpoints and finish : a short sine blip
+function beep(freq,len=0.14,vol=0.12){if(!actx)return;const t=actx.currentTime,o=actx.createOscillator(),g=actx.createGain();o.type="triangle";o.frequency.value=freq;
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol,t+0.01);g.gain.exponentialRampToValueAtTime(0.001,t+len);o.connect(g);g.connect(master);o.start(t);o.stop(t+len+0.02);}
 
 function hash(a,b){let h=(a*374761393+b*668265263)|0;h=(h^(h>>>13))*1274126177|0;return((h^(h>>>16))>>>0)/4294967296;}
 const clamp=(v,a,b)=>v<a?a:v>b?b:v;
@@ -426,6 +432,19 @@ const runRing=new THREE.Mesh(new THREE.RingGeometry(38,45,48).rotateX(-Math.PI/2
 const runBeam=new THREE.Mesh(new THREE.CylinderGeometry(8,14,700,16,1,true).translate(0,350,0),
   new THREE.MeshBasicMaterial({color:0x5dff8a,transparent:true,opacity:0.22,depthWrite:false,side:THREE.DoubleSide,blending:THREE.AdditiveBlending,fog:false}));
 runRing.renderOrder=runBeam.renderOrder=2;runRing.visible=runBeam.visible=false;scene.add(runRing,runBeam);
+// street races : a chequered beam over the start line ( and the finish ) , a yellow one over the next checkpoint , a ring to
+// drive through , and faint rings over the checkpoints after it
+const chequer=canvasTex(64,256,(g,w,h)=>{for(let y=0;y<h;y+=16)for(let x=0;x<w;x+=16){g.fillStyle=((x+y)/16)%2?"#111":"#f4f4f4";g.fillRect(x,y,16,16);}});
+chequer.repeat.set(3,8);
+const raceBeamChq=new THREE.Mesh(new THREE.CylinderGeometry(9,12,620,20,1,true).translate(0,310,0),
+  new THREE.MeshBasicMaterial({map:chequer,transparent:true,opacity:0.55,depthWrite:false,side:THREE.DoubleSide,fog:false}));
+const raceBeamCp=new THREE.Mesh(new THREE.CylinderGeometry(8,14,620,16,1,true).translate(0,310,0),
+  new THREE.MeshBasicMaterial({color:0xffd84a,transparent:true,opacity:0.24,depthWrite:false,side:THREE.DoubleSide,blending:THREE.AdditiveBlending,fog:false}));
+const raceRing=new THREE.Mesh(new THREE.RingGeometry(0.88,1,56).rotateX(-Math.PI/2),
+  new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0.7,depthWrite:false,fog:false}));
+const raceDots=[];for(let i=0;i<6;i++){const m=new THREE.Mesh(new THREE.RingGeometry(40,45,40).rotateX(-Math.PI/2),
+  new THREE.MeshBasicMaterial({color:0xffd84a,transparent:true,opacity:0.22,depthWrite:false,fog:false}));m.visible=false;m.renderOrder=2;raceDots.push(m);scene.add(m);}
+raceBeamChq.renderOrder=raceBeamCp.renderOrder=raceRing.renderOrder=2;raceBeamChq.visible=raceBeamCp.visible=raceRing.visible=false;scene.add(raceBeamChq,raceBeamCp,raceRing);
 // Clean Slate : a spray booth over a side street , four posts , a pink roof , a striped pad , a sign each way
 const shops=[];
 const shopDark=new THREE.MeshLambertMaterial({color:0x2b2d33}),shopPink=new THREE.MeshLambertMaterial({color:0xff4fb8,emissive:0xff4fb8,emissiveIntensity:0.35});
@@ -518,7 +537,7 @@ function ent(x,y,f){const now=performance.now();return {x,y,px:x,py:y,tx:x,ty:y,
 const me=ent(5000,5000,0);
 const others=new Map();
 const names=new Map();
-let hot={x:5000,y:5000,r:200},jobKind=null,run=null,chase=null;
+let hot={x:5000,y:5000,r:200},jobKind=null,run=null,chase=null,race=null,racer=null;
 const cops=new Map();     // the police cars near you : id -> an entity like everyone else's
 let moveSeq=1,useSeq=1,layerSeq=1,lastUseAt=0,showMap=false,joined=false;
 function setTarget(o,x,y,now){
@@ -685,6 +704,7 @@ function onFrame(op,dv,p,n){
       else if(o===C_LAYER&&r===17)say("You need wheels first. Press B for Dale's lot.");
       else if(o===C_BUY&&r===2)say("Dale doesn't do credit. Not enough cash.");
       else if(o===C_TIP)say(r===3?"Give it a rest. One tip every 20 seconds.":r===2?"They're clean. Nothing to tell the police.":"They're not near enough to point out.");
+      else if(o===C_RACE)say(r===1?"No race is taking entries right now.":r===3?"The entry's $"+(race?race.fee:50)+". You haven't got it.":r===4?"The race is full.":"Pull up at the start line, in your car, to enter.");
       else if(o===C_RUN)say(layer===1?"Nowhere to send you from here. Try out on the streets.":"Dale's runs are by car. Get in first (F).");break;}
     case S_RUN:{const st=dv.getUint8(p),x=dv.getFloat32(p+1,true),y=dv.getFloat32(p+5,true),due=dv.getUint32(p+9,true),pay=dv.getUint32(p+13,true);
       if(st===RUN_ON){const fresh=!run;run={x,y,due,pay,kind:districtAt(x,y)};
@@ -717,6 +737,33 @@ function onFrame(op,dv,p,n){
       if(what===TIP_TAKEN){lastTip=now;say("You called it in on "+nm+". If the police pick them up in the next minute , half of it's yours.",4200);play("ui",0.5);}
       else if(what===TIP_SNITCHED){big("SNITCHED ON",nm+" called the police on you","#ff9c4d",2800);play("punch",0.4,1.3);}
       else if(what===TIP_BOUNTY){big("BOUNTY","+$"+amt.toLocaleString()+" · the police picked "+nm+" up","#7dde6a",3000);play("cash",0.9);play("pickup",0.5);}
+      break;}
+    case S_RACE:{const st=dv.getUint8(p),no=dv.getUint32(p+1,true),start=dv.getUint32(p+5,true),end=dv.getUint32(p+9,true),fee=dv.getUint16(p+13,true),
+        purse=dv.getUint16(p+15,true),entrants=dv.getUint8(p+17),np=dv.getUint8(p+18);let q=p+19;const pts=[];
+      for(let i=0;i<np;i++,q+=8)pts.push([dv.getFloat32(q,true),dv.getFloat32(q+4,true)]);
+      const nr=dv.getUint8(q++),res=[];for(let i=0;i<nr;i++){const id=dv.getUint32(q,true),t=dv.getUint32(q+4,true),prize=dv.getUint32(q+8,true);const [nm,q2]=rstr(dv,q+12);q=q2;res.push({id,t,prize,nm:nm||names.get(id)||"somebody"});}
+      const fresh=!race||race.no!==no;race={st,no,start,end,fee,purse,entrants,pts,res,kind:districtAt(pts[0][0],pts[0][1])};
+      if(fresh&&st===RACE_OPEN){racer=null;feed("🏁 Street race in "+(race.kind?KIND_NAME[race.kind]:"the city")+" in "+Math.round((start-tick)/20)+" s · $"+fee+" to enter · bring a car");
+        if(myCar)say("A street race is starting in "+(race.kind?KIND_NAME[race.kind]:"the city")+". Pull up at the chequered beam and press G to enter.",4200);}
+      if(st===RACE_ON&&!(racer&&racer.on))say("The street race is on: "+entrants+(entrants===1?" racer":" racers")+" out on the streets.",2600);
+      if(st===RACE_OVER){
+        if(res.length)feed("🏁 "+res[0].nm+" won the street race in "+(res[0].t/20).toFixed(1)+" s"+(res[0].prize?" · $"+res[0].prize.toLocaleString():""));
+        else feed(entrants?"🏁 Nobody finished the street race. The house keeps the pot.":"🏁 Nobody turned up for the street race.");
+        race=null;}
+      break;}
+    case S_RACER:{const what=dv.getUint8(p),next=dv.getUint8(p+1),place=dv.getUint8(p+2),t=dv.getUint32(p+3,true),amt=dv.getUint32(p+7,true);
+      if(!racer)racer={};racer.next=next;
+      if(what===RACER_ENTERED){if(!racer.in){racer.in=true;big("YOU'RE IN","$"+amt+" entry paid · stay on the line till it goes","#ffffff",2400);play("cash",0.5,0.8);}}
+      else if(what===RACER_WITHDRAWN){racer=null;say("You pulled out. Your $"+amt+" is back.");}
+      else if(what===RACER_SCRATCHED){racer=null;big("SCRATCHED","you weren't on the line in your car when it went · $"+amt+" back","#ff9c4d",2800);}
+      else if(what===RACER_GO){racer.on=true;racer.goAt=performance.now();big("GO!","checkpoint 1 of "+(race?race.pts.length-2:4)+" , then the finish","#7dde6a",1400);beep(1046,0.5,0.16);}
+      else if(what===RACER_CHECKPOINT){const k=next-1,n=race?race.pts.length-2:4;big("CHECKPOINT "+k+"/"+n,(t/20).toFixed(1)+" s","#ffd84a",1100);beep(784,0.18);beep(1175,0.25,0.08);
+        if(race)burst(race.pts[k][0],race.pts[k][1],"#ffd84a",30);}
+      else if(what===RACER_FINISHED){racer.on=false;racer.done=true;racer.place=place;
+        big(["","1ST!","2ND","3RD"][place]||place+"TH",(t/20).toFixed(1)+" s · "+(place<=3?"you're in the money":"no prize this time"),place===1?"#ffd84a":"#ffffff",3200);
+        beep(1046,0.2);setTimeout(()=>beep(1318,0.2),150);setTimeout(()=>beep(1568,0.45),300);burst(me.x,me.y,"#ffffff",50);burst(me.x,me.y,"#ffd84a",40);}
+      else if(what===RACER_DNF){racer=null;big("OUT OF THE RACE",layer===1?"the clock ran out":"you got out of the car","#ff9c4d",2600);play("punch",0.4,0.8);}
+      else if(what===RACER_PRIZE){big("PRIZE MONEY","+$"+amt.toLocaleString()+" from the pot","#7dde6a",3000);play("cash",0.9);play("pickup",0.6);racer=null;}
       break;}
     case S_HORN:{const id=dv.getUint32(p,true),o=id===myId?me:others.get(id);if(o){horn(o.x,o.y,id===myId);o.hornUntil=now+450;}break;}
     case S_CHAT:{const id=dv.getUint32(p,true);const [t]=rstr(dv,p+4);
@@ -832,6 +879,51 @@ function updateChase(now){
   if(el.dataset.t!==t+chase.cops){el.dataset.t=t+chase.cops;$("chasetxt").innerHTML=t;$("chasen").textContent=chase.cops===1?"a police car":chase.cops+" police cars";}
   el.classList.toggle("seen",!!chase.seen);
 }
+let raceCount=0;
+function updateRace(now){
+  const el=$("race");
+  const on=race&&(race.st===RACE_OPEN||race.st===RACE_ON);
+  const mine=on&&racer&&(racer.in||racer.on);
+  raceDots.forEach(d=>d.visible=false);
+  if(!on){el.style.display="none";raceBeamChq.visible=raceBeamCp.visible=raceRing.visible=false;return;}
+  // where to look : the start line before it goes , then ( for a racer ) the next checkpoint , the finish last
+  const racing=mine&&racer.on,k=racing?racer.next:0,last=race.pts.length-1;
+  if(race.st===RACE_ON&&!racing){                                      // somebody else's race : the finish
+    const [fx,fy]=race.pts[last];raceBeamChq.visible=true;raceBeamCp.visible=false;raceBeamChq.position.set(fx,0,fy);raceRing.visible=false;
+  }else{
+    const [tx,ty]=race.pts[k],chq=k===0||k===last,r=k===0?RACE_START_R:45;
+    raceBeamChq.visible=chq;raceBeamCp.visible=!chq;(chq?raceBeamChq:raceBeamCp).position.set(tx,0,ty);
+    raceRing.visible=true;raceRing.position.set(tx,1.5,ty);raceRing.scale.setScalar(r);raceRing.material.color.setHex(chq?0xffffff:0xffd84a);
+    raceRing.material.opacity=0.45+0.3*Math.sin(now/170);
+    if(racing)for(let i=k+1,j=0;i<=last&&j<raceDots.length;i++,j++){raceDots[j].visible=true;raceDots[j].position.set(race.pts[i][0],1.3,race.pts[i][1]);}
+  }
+  el.style.display="flex";
+  const [gx,gy]=race.st===RACE_ON&&!racing?race.pts[last]:race.pts[k],dx=gx-me.x,dy=gy-me.y,d=Math.hypot(dx,dy);
+  const toGo=Math.max(0,(race.start-tick)/20),secs=Math.ceil(toGo);
+  const clock=s=>Math.floor(s/60)+":"+String(Math.floor(s%60)).padStart(2,"0");
+  let t,txt;
+  if(race.st===RACE_OPEN){
+    const atLine=layer===1&&Math.hypot(race.pts[0][0]-me.x,race.pts[0][1]-me.y)<=RACE_START_R;
+    t=mine?"you're in · street race":"street race";
+    txt=`goes in <b>${clock(toGo)}</b> · ${race.entrants} entered · `+(mine?(atLine?"stay on the line":"<b style='color:#ff6b5a'>get back to the line</b>")+" · G pulls out":
+      atLine?`<b style="color:#7dde6a">G to enter · $${race.fee}</b>`:`${race.kind?KIND_NAME[race.kind]+" · ":""}${Math.round(d).toLocaleString()} units ${compass(dx,dy)} · $${race.fee} in , top 3 split the pot`);
+    if(mine&&secs<=3&&secs>=1&&secs!==raceCount){raceCount=secs;big(String(secs),null,"#ffffff",700);beep(523,0.16);}
+  }else if(racing){
+    const n=last-1,el2=(tick-race.start)/20,left=Math.max(0,(race.end-tick)/20);
+    t=k===last?"the finish":"checkpoint "+k+" of "+n;
+    txt=`${Math.round(d).toLocaleString()} units ${compass(dx,dy)} · <b>${el2.toFixed(1)} s</b> · <span style="color:${left<10?"#ff6b5a":"#b8b2a3"}">${clock(left)} left</span>`;
+  }else{
+    t="street race on";txt=`${race.entrants} ${race.entrants===1?"racer":"racers"} out · the finish ${Math.round(d).toLocaleString()} units ${compass(dx,dy)}`+(mine&&racer.done?" · you're over the line":"");
+  }
+  if(el.dataset.t!==t+txt){el.dataset.t=t+txt;$("racet").textContent=t;$("racetxt").innerHTML=txt;}
+  $("racearrow").style.transform=`rotate(${angDiff(Math.atan2(dy,dx),camMode==="top"?-Math.PI/2:camYaw)}rad)`;
+  if(race.st!==RACE_OPEN)raceCount=0;
+}
+function raceToggle(){
+  if(!race||race.st!==RACE_OPEN){say(race&&race.st===RACE_ON?"This race has gone. There'll be another in a couple of minutes.":"No race is taking entries right now. Watch the feed.",2200);return;}
+  if(racer&&racer.in){send(frame(C_RACE,[["u8",0]]));return;}
+  if(layer!==1){say("Races are in a car. Get in first (F), then pull up at the start line.");return;}
+  send(frame(C_RACE,[["u8",1]]));}
 function updateSpeedo(){const el=$("speedo"),on=layer===1&&!!(me.flags&0x80);el.style.display=on?"block":"none";if(!on)return;
   const kmh=Math.round(Math.abs(carV)*0.617),t=`${kmh}<small> km/h${carV<-1?" · R":""}</small>`;if(el.dataset.t!==t){el.dataset.t=t;$("kmh").innerHTML=t;}
   $("bar").style.width=clamp(Math.abs(carV),0,100)+"%";}
@@ -886,6 +978,7 @@ addEventListener("keydown",e=>{
   if(k==="h"){if(!e.repeat)honk();return;}
   if(k==="r"){if(!e.repeat)runToggle();return;}
   if(k==="t"){if(!e.repeat)tipOff();return;}
+  if(k==="g"){if(!e.repeat)raceToggle();return;}
   if(k==="f"){if(!e.repeat)carToggle();return;}
   if(k==="b"){toggleLot();return;}
   if(k==="m"){showMap=!showMap;return;}
@@ -913,6 +1006,7 @@ $("tcar").addEventListener("touchstart",e=>{carToggle();e.preventDefault();},{pa
 $("tlot").addEventListener("touchstart",e=>{toggleLot();e.preventDefault();},{passive:false});
 $("thorn").addEventListener("touchstart",e=>{audioInit();honk();e.preventDefault();},{passive:false});
 $("trun").addEventListener("touchstart",e=>{runToggle();e.preventDefault();},{passive:false});
+$("trace").addEventListener("touchstart",e=>{audioInit();raceToggle();e.preventDefault();},{passive:false});
 $("to2d").href="2d.html"+location.search;
 
 function join(n){$("join").style.display="none";joined=true;play("ui",0.01);audioInit();connect(n);cv.focus();}
@@ -1030,6 +1124,11 @@ function drawMini(now){
   g.fillStyle="#ffcf6b";g.globalAlpha=0.45+0.3*Math.sin(now/250);g.beginPath();g.arc(4+hot.x*sc,4+hot.y*sc,Math.max(4,hot.r*sc),0,7);g.fill();g.globalAlpha=1;
   {const ph=Math.floor(now/200)%2;for(const o of cops.values()){g.fillStyle=(ph^(o.copState&1))?"#ff3b3b":"#4d7dff";g.fillRect(2+o.x*sc,2+o.y*sc,big?5:4,big?5:4);}}
   g.fillStyle="#ff4fb8";for(const sh of shops){g.fillRect(4+sh.cx*sc-2.5,4+sh.cz*sc-2.5,5,5);}
+  if(race&&(race.st===RACE_OPEN||race.st===RACE_ON)){const racing=racer&&racer.on,ph=Math.floor(now/250)%2;
+    const show=race.st===RACE_OPEN?[0]:racing?[racer.next]:[race.pts.length-1];
+    if(racing)for(let i=racer.next+1;i<race.pts.length;i++){g.fillStyle="#ffd84a66";g.fillRect(4+race.pts[i][0]*sc-2,4+race.pts[i][1]*sc-2,4,4);}
+    for(const i of show){const [x,y]=race.pts[i],s=big?9:7,chq=i===0||i===race.pts.length-1;
+      g.fillStyle=chq?(ph?"#fff":"#111"):"#ffd84a";g.fillRect(4+x*sc-s/2,4+y*sc-s/2,s,s);g.strokeStyle=chq?(ph?"#111":"#fff"):"#000";g.strokeRect(4+x*sc-s/2,4+y*sc-s/2,s,s);}}
   if(run){g.fillStyle="#5dff8a";g.globalAlpha=0.6+0.4*Math.sin(now/150);g.beginPath();g.arc(4+run.x*sc,4+run.y*sc,big?6:4,0,7);g.fill();g.globalAlpha=1;}
   const px=4+me.x*sc,py=4+me.y*sc,a=camMode==="top"?-Math.PI/2:camYaw;
   g.fillStyle="#fff";g.save();g.translate(px,py);g.rotate(a);g.beginPath();g.moveTo(7,0);g.lineTo(-4,-4.5);g.lineTo(-2,0);g.lineTo(-4,4.5);g.fill();g.restore();
@@ -1061,7 +1160,7 @@ function loop(now){
   $("jobtxt").innerHTML=inJob?`<b style="color:#7dde6a">ON THE JOB</b> · triple cash · more heat`:`in ${jobKind?KIND_NAME[jobKind]:"the city"} · ${Math.round(d).toLocaleString()} units ${compass(dx,dy)}`;
   const rel=angDiff(Math.atan2(dy,dx),camMode==="top"?-Math.PI/2:camYaw);$("arrow").style.transform=`rotate(${rel}rad)`;$("arrow").style.opacity=inJob?0.3:1;
   stepCops(now,dt);
-  stepSparks(dt);stepSmoke(dt);carEffects(dt);updateRun(now);updateSpeedo();updateChase(now);
+  stepSparks(dt);stepSmoke(dt);carEffects(dt);updateRun(now);updateRace(now);updateSpeedo();updateChase(now);
   drawMini(now);
   renderer.render(scene,camera);
   requestAnimationFrame(loop);
@@ -1077,6 +1176,9 @@ if(VIEW){ // synchronously , so the first frame is drawn before the page's load 
     o.ang=a;o.born=-1e9;o.step=i;o.speed=i%2?80:0;others.set(100+i,o);names.set(100+i,"parolee"+(100+i));o.seen=1e12;}
   if(Q.get("bubble"))me.bubble=Q.get("bubble"),me.bubbleUntil=1e12;
   if(Q.get("shops"))buildShops(Q.get("shops").split(";").map(t=>t.split(",").map(Number)));
+  if(Q.get("race")){const pts=Q.get("race").split(";").map(t=>t.split(",").map(Number)),nx=+(Q.get("next")||0); // &race=x,y;x,y;… &next=k ( 0 : taking entries )
+    race={st:nx?RACE_ON:RACE_OPEN,no:1,start:nx?-400:900,end:1200,fee:50,purse:100,entrants:3,pts,res:[],kind:districtAt(pts[0][0],pts[0][1])};
+    if(nx)racer={in:true,on:true,next:nx};else if(Q.get("entered"))racer={in:true};}
   for(let i=0;i<+(Q.get("cops")||0);i++){const a=1+i*2.1,r=30+i*14,o=ent(VIEW[0]+Math.cos(a)*r,VIEW[1]+Math.sin(a)*r,0x80);
     o.cop=true;o.ang=o.heading=a+1.6;o.copState=1|(i===0?COP_YOURS:0);o.born=-1e9;o.seen=1e12;cops.set(500+i,o);}
   last=performance.now();loop(last);

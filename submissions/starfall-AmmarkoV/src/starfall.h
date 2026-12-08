@@ -96,6 +96,7 @@
 #define C_HORN          0xAB            /* ( empty ) : sound your horn , at most twice a second , in a car */
 #define C_RUN           0xAC            /* u8 1 take one of Dale's runs ( in a car ) , 0 call it off      */
 #define C_TIP           0xB0            /* u32 id : tip the police off about a player near you with stars  */
+#define C_RACE          0xB4            /* u8 1 enter the street race ( at its start line , in a car ) , 0 pull out */
 
 #define S_CHAT          0xA3            /* u32 fromId , str text : to everyone within 150 of the speaker  */
 #define S_FEED          0xA4            /* u8 type , u32 id , str name , u16 extra : to everyone          */
@@ -110,6 +111,11 @@
                                            body shops , once , on join                                     */
 #define S_SHOP          0xB2            /* u8 result , u32 cost : to a driver who pulls into a body shop   */
 #define S_TIP           0xB3            /* u8 what , u32 id , u32 amount : tip-offs and bounties           */
+#define S_RACE          0xB5            /* the street race , to everyone : u8 state , u32 race , u32 startTick ,
+                                         * u32 endTick , u16 fee , u16 purse , u8 entrants , u8 n , n x ( f32 x ,
+                                         * f32 y ) ( the start line , the checkpoints , the finish ) , u8 m ,
+                                         * m x ( u32 id , u32 ticks , u32 prize , str name ) ( the results , when over ) */
+#define S_RACER         0xB6            /* u8 what , u8 next , u8 place , u32 ticks , u32 amount : to a racer */
 
 #define SHOP_DONE       1               /* resprayed : the heat is gone ( and any chase with it )      */
 #define SHOP_BROKE      2               /* not enough cash for it                                      */
@@ -121,6 +127,21 @@
 #define TIP_NOT_HERE    1               /* REJECT( C_TIP , reason ) : nobody by that id near you       */
 #define TIP_CLEAN       2               /* they have no stars : nothing to tell                        */
 #define TIP_TOO_SOON    3               /* one tip every 20 s                                          */
+#define RACE_OPEN       1               /* S_RACE states : announced , taking entries at the start line */
+#define RACE_ON         2               /* started : the racers are out                                */
+#define RACE_OVER       3               /* finished : the results ( and nobody turning up is a result ) */
+#define RACER_ENTERED   1               /* S_RACER : you're in , the fee is paid                       */
+#define RACER_WITHDRAWN 2               /* you pulled out before the start : fee back                  */
+#define RACER_GO        3               /* the start : go for checkpoint next                          */
+#define RACER_CHECKPOINT 4              /* through one : next is the one after ( ticks since the start ) */
+#define RACER_FINISHED  5               /* over the line : place , ticks                               */
+#define RACER_DNF       6               /* out of the car , or out of time                             */
+#define RACER_SCRATCHED 7               /* not at the start line in a car when it went : fee back      */
+#define RACER_PRIZE     8               /* amount is yours                                             */
+#define RACE_CLOSED     1               /* REJECT( C_RACE , reason ) : no race taking entries          */
+#define RACE_NOT_HERE   2               /* not in a car at the start line                              */
+#define RACE_BROKE      3               /* not enough cash for the fee                                 */
+#define RACE_FULL       4               /* every place is taken                                        */
 
 #define CHASE_ON        1               /* S_CHASE : the police are after you ( every half second )    */
 #define CHASE_LOST      2               /* you lost them                                                */
@@ -149,6 +170,8 @@
 #define WALLET_SPRAY    6               /* paid a body shop */
 #define WALLET_BOUNTY   7               /* a bounty for a tip-off */
 #define WALLET_TIPPED   8               /* somebody's tip-off put heat on you */
+#define WALLET_RACE     9               /* a race fee paid , or back */
+#define WALLET_PRIZE    10              /* prize money from a race */
 
 #define BUY_NO_SUCH_CAR 1               /* REJECT( C_BUY , reason ) */
 #define BUY_NO_CASH     2
@@ -275,7 +298,8 @@ enum
   EV_BUY,
   EV_HORN,
   EV_RUN,
-  EV_TIP
+  EV_TIP,
+  EV_RACE
 };
 
 struct event
@@ -342,7 +366,8 @@ static inline int terrain_allows(uint32_t cell,unsigned layer) { return (layer<4
 
 /* ------------------------------------------------------------------ the world ( game.c ) */
 int game_run(uint64_t seed,unsigned int workers);
-extern uint32_t gameStartCash;   /* the cash a new player starts with : START_CASH , 0 by default */
+extern uint32_t gameStartCash;
+extern uint32_t raceCountdownSecs;   /* the cash a new player starts with : START_CASH , 0 by default */
 
 /* What the HTTP side shows ( http.c ) : the tick thread publishes it once a second. */
 #define DENSITY_GRID 100
@@ -354,7 +379,7 @@ struct world_snapshot
   double avgTickMs,worstTickMs,avgFanoutMs;
   uint32_t lateTicks;
   double mbOutPerSec,bytesPerPlayerPerSec;
-  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties;
+  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties,races,racers;
   uint32_t driving,cops;
   uint32_t boardCount;
   struct { uint32_t id; uint64_t balance; char name[NAME_MAX_BYTES+1]; } board[BOARD_SIZE];

@@ -60,7 +60,7 @@
 <div id="big"></div>
 <div id="msg" class="panel"></div>
 <div id="chat"><input id="chatin" maxlength="120" placeholder="say something to everyone nearby…"></div>
-<div id="help">WASD move · <b>Space</b> hustle · <b>F</b> get in / out · <b>B</b> Dale's lot · <b>Enter</b> talk · <b>M</b> map · <b>N</b> sound · wheel zoom · <a href="index.html" style="pointer-events:auto">3D view</a></div>
+<div id="help">WASD move · <b>Space</b> hustle · <b>F</b> get in / out · <b>G</b> enter a street race · <b>B</b> Dale's lot · <b>Enter</b> talk · <b>M</b> map · <b>N</b> sound · wheel zoom · <a href="index.html" style="pointer-events:auto">3D view</a></div>
 <div id="lot" class="panel"><h2>DALE'S LOT</h2><p>"Cash only, no questions. I'll have it waiting at the kerb."</p><div id="cars"></div>
   <p style="margin:10px 0 0">Number keys buy · <b>F</b> on any road to get in · <b>Esc</b> closes</p></div>
 <div id="touch"><div id="stick"></div><button class="tbtn" id="thustle" style="bottom:110px">$</button><button class="tbtn" id="tcar" style="bottom:28px">CAR</button>
@@ -78,9 +78,10 @@
 <script>
 "use strict";
 // ---------------------------------------------------------------- protocol ( docs/CORE.md and this game's extensions )
-const C_HELLO=0x01,C_MOVE=0x02,C_USE=0x03,C_LAYER=0x04,C_CHAT=0xA8,C_BUY=0xAA;
+const C_HELLO=0x01,C_MOVE=0x02,C_USE=0x03,C_LAYER=0x04,C_CHAT=0xA8,C_BUY=0xAA,C_RACE=0xB4;
 const S_WELCOME=0x81,S_STATE=0x82,S_LEAVE=0x83,S_INFO=0x84,S_RESULT=0x85,S_HOTSPOT=0x86,S_TICK_END=0x87,S_REJECT=0x88,
-      S_CHAT=0xA3,S_FEED=0xA4,S_BOARD=0xA5,S_WALLET=0xA6,S_COPS=0xAD,S_CHASE=0xAE,S_SHOPS=0xB1,S_SHOP=0xB2,S_TIP=0xB3;
+      S_CHAT=0xA3,S_FEED=0xA4,S_BOARD=0xA5,S_WALLET=0xA6,S_COPS=0xAD,S_CHASE=0xAE,S_SHOPS=0xB1,S_SHOP=0xB2,S_TIP=0xB3,S_RACE=0xB5,S_RACER=0xB6;
+let race=null,racer=null;   // the street race ( S_RACE ) , and how you're doing in it ( S_RACER )
 const cops=new Map();let chased=0,shops=[];
 const FINDS=[["loose change","#c9c3b3"],["a wallet","#b98f5a"],["a phone","#8ec9ff"],["a watch","#ffd98a"],
              ["a BRIEFCASE","#ff9de2"],["a BAG OF CASH","#7dde6a"]];
@@ -188,6 +189,23 @@ function onFrame(op,dv,p,n){
     case S_TIP:{const w=dv.getUint8(p),nm=names.get(dv.getUint32(p+1,true))||"somebody",amt=dv.getUint32(p+5,true);
       if(w===1)big("SNITCHED ON",nm+" called the police on you","#ff9c4d",2800);
       else if(w===3)big("BOUNTY","+$"+amt.toLocaleString()+" · the police picked "+nm+" up","#7dde6a",3000);break;}
+    case S_RACE:{const st=dv.getUint8(p),no=dv.getUint32(p+1,true),start=dv.getUint32(p+5,true),end=dv.getUint32(p+9,true),fee=dv.getUint16(p+13,true),
+        entrants=dv.getUint8(p+17),np=dv.getUint8(p+18);let q=p+19;const pts=[];for(let i=0;i<np;i++,q+=8)pts.push([dv.getFloat32(q,true),dv.getFloat32(q+4,true)]);
+      const nr=dv.getUint8(q++),res=[];for(let i=0;i<nr;i++){const id=dv.getUint32(q,true),t=dv.getUint32(q+4,true),prize=dv.getUint32(q+8,true);const [nm,q2]=rstr(dv,q+12);q=q2;res.push({id,t,prize,nm:nm||names.get(id)||"somebody"});}
+      const fresh=!race||race.no!==no;race={st,no,start,end,fee,entrants,pts};
+      if(fresh&&st===1){racer=null;feed("🏁 A street race goes in "+Math.round((start-tick)/20)+" s · $"+fee+" to enter · bring a car");}
+      if(st===3){feed(res.length?"🏁 "+res[0].nm+" won the street race in "+(res[0].t/20).toFixed(1)+" s":"🏁 Nobody finished the street race.");race=null;}
+      break;}
+    case S_RACER:{const w=dv.getUint8(p),next=dv.getUint8(p+1),place=dv.getUint8(p+2),t=dv.getUint32(p+3,true),amt=dv.getUint32(p+7,true);
+      if(!racer)racer={};racer.next=next;
+      if(w===1){racer.in=true;say("You're in the race. Stay on the line till it goes.");}
+      else if(w===2||w===7){racer=null;say(w===2?"You pulled out. Fee back.":"You weren't on the line in your car when it went. Fee back.");}
+      else if(w===3){racer.on=true;big("GO!","through every checkpoint , then the finish","#7dde6a",1400);}
+      else if(w===4)big("CHECKPOINT "+(next-1),(t/20).toFixed(1)+" s","#ffd84a",1000);
+      else if(w===5){racer.on=false;racer.done=true;big(["","1ST!","2ND","3RD"][place]||place+"TH",(t/20).toFixed(1)+" s","#ffd84a",3000);}
+      else if(w===6){racer=null;big("OUT OF THE RACE",null,"#ff9c4d",2400);}
+      else if(w===8){racer=null;big("PRIZE MONEY","+$"+amt.toLocaleString(),"#7dde6a",3000);play("cash",0.9);}
+      break;}
     case S_INFO:{const id=dv.getUint32(p,true);const [nm]=rstr(dv,p+4);names.set(id,nm);break;}
     case S_STATE:{const cnt=dv.getUint16(p+4,true);let q=p+6;const now=performance.now();
       for(let i=0;i<cnt;i++,q+=13){const id=dv.getUint32(q,true),x=dv.getFloat32(q+4,true),y=dv.getFloat32(q+8,true),f=dv.getUint8(q+12);
@@ -202,7 +220,8 @@ function onFrame(op,dv,p,n){
     case S_REJECT:{const o=dv.getUint8(p),r=dv.getUint8(p+1);
       if(o===C_LAYER&&r===16)say(layer?"You can only get out where you can stand.":"Cars stay on the asphalt. Find a road.");
       else if(o===C_LAYER&&r===17)say("You need wheels first. Press B for Dale's lot.");
-      else if(o===C_BUY&&r===2)say("Dale doesn't do credit. Not enough cash.");break;}
+      else if(o===C_BUY&&r===2)say("Dale doesn't do credit. Not enough cash.");
+      else if(o===C_RACE)say(r===1?"No race is taking entries right now.":r===3?"You can't afford the entry.":r===4?"The race is full.":"Pull up at the start line, in your car, to enter.");break;}
     case S_CHAT:{const id=dv.getUint32(p,true);const [t]=rstr(dv,p+4);
       const o=id===myId?me:others.get(id);if(o){o.bubble=t;o.bubbleUntil=performance.now()+6000;}break;}
     case S_FEED:{const type=dv.getUint8(p);const id=dv.getUint32(p+1,true);const [nm,q]=rstr(dv,p+5);const extra=dv.getUint16(q,true);
@@ -273,6 +292,7 @@ addEventListener("keydown",e=>{
   if(k==="enter"){chatBox.style.display="block";chatIn.focus();keys.clear();updateDir();e.preventDefault();return;}
   if(k===" "||k==="e"){hustle();e.preventDefault();return;}
   if(k==="f"){if(!e.repeat)carToggle();return;}
+  if(k==="g"){if(!e.repeat){if(!race||race.st!==1)say("No race is taking entries right now.");else send(frame(C_RACE,[["u8",racer&&racer.in?0:1]]));}return;}
   if(k==="b"){toggleLot();return;}
   if(k==="m"){showMap=!showMap;return;}
   if(k==="n"){soundOn=!soundOn;say(soundOn?"sound on":"sound off",1200);return;}
@@ -513,6 +533,12 @@ function draw(now){
   drawJob(now);
   for(const [x0,y0,x1,y1] of shops){g.fillStyle="#f2c230";g.fillRect(x0,y0,x1-x0,y1-y0);g.strokeStyle="#ff4fb8";g.lineWidth=3;g.strokeRect(x0-2,y0-2,x1-x0+4,y1-y0+4);
     g.fillStyle="#ff6fd0";g.font="700 7px system-ui";g.textAlign="center";g.fillText("CLEAN SLATE",(x0+x1)/2,(y0+y1)/2+2.5);g.textAlign="left";}
+  if(race&&race.st<3){const racing=racer&&racer.on,last=race.pts.length-1;   // the start line , the checkpoints , the finish
+    race.pts.forEach(([x,y],i)=>{const cur=race.st===1?i===0:racing?i===racer.next:i===last,chq=i===0||i===last,r=i===0?80:45;
+      if(!cur&&!racing)return;if(racing&&i<racer.next)return;
+      g.globalAlpha=cur?0.55+0.3*Math.sin(now/170):0.25;g.lineWidth=cur?4:2;g.setLineDash(chq?[8,8]:[]);
+      g.strokeStyle=chq?(Math.floor(now/250)%2?"#fff":"#111"):"#ffd84a";g.beginPath();g.arc(x,y,r,0,7);g.stroke();g.setLineDash([]);g.globalAlpha=1;
+      g.fillStyle=chq?"#fff":"#ffd84a";g.font="700 9px system-ui";g.textAlign="center";g.fillText(i===0?"START":i===last?"FINISH":String(i),x,y+3);g.textAlign="left";});}
   for(const [id,o] of others){if(o.flags&0x80)drawCar(o,(o.flags&7)+1,false,now);else drawPed(o,id,false,now);}
   if(myId){if(me.flags&0x80)drawCar(me,(me.flags&7)+1,true,now);else drawPed(me,myId,true,now);}
   // the police : a white car , a light bar flashing red and blue
@@ -530,6 +556,10 @@ function draw(now){
   drawHud(now);
   if(chased&&now-chased<1600){g.setTransform(dpr,0,0,dpr,0,0);g.font="800 15px system-ui";g.textAlign="center";
     g.fillStyle=Math.floor(now/250)%2?"#ff3b3b":"#4d7dff";g.fillText("🚨 THE POLICE ARE AFTER YOU · LOSE THEM",W/2,96);g.textAlign="left";}
+  if(race&&race.st<3){const racing=racer&&racer.on,last=race.pts.length-1,k=race.st===1?0:racing?racer.next:last,[tx,ty]=race.pts[k],dx=tx-me.x,dy=ty-me.y;
+    const txt=race.st===1?`🏁 STREET RACE · goes in ${Math.max(0,Math.ceil((race.start-tick)/20))} s · ${race.entrants} entered · `+(racer&&racer.in?"you're in · G pulls out":`start ${Math.round(Math.hypot(dx,dy))} units ${compass(dx,dy)} · G at the line ($${race.fee})`):
+      racing?`🏁 ${k===last?"THE FINISH":"CHECKPOINT "+k+" of "+(last-1)} · ${Math.round(Math.hypot(dx,dy))} units ${compass(dx,dy)} · ${((tick-race.start)/20).toFixed(1)} s`:`🏁 street race on · ${race.entrants} out`;
+    g.setTransform(dpr,0,0,dpr,0,0);g.font="700 13px system-ui";g.textAlign="center";g.fillStyle="#ffffff";g.fillText(txt,W/2,chased&&now-chased<1600?118:96);g.textAlign="left";}
   requestAnimationFrame(draw);
 }
 function drawHud(now){

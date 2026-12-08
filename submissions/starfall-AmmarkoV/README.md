@@ -34,6 +34,7 @@ WebGL, and anyone who prefers the map view, can use `/2d.html`.
 | **F** | get in your car (on any road) or get out |
 | **B** | Dale's lot: buy a car, number keys pick one |
 | **T** | tip the police off about the nearest player within 150 units who has a star or more (their name tag says so) |
+| **G** | enter the street race, at its start line in your car (again to pull out before the start) |
 | **Enter** | say something to everyone within 150 units |
 | **M** | the whole city · **N** sound on/off |
 | **Phones** | thumb stick bottom-left (in a car: up is gas, down brakes, sideways steers), drag to look, hustle, car, lot, horn and run buttons bottom-right |
@@ -72,6 +73,17 @@ on them, which can bring the police, but a tip never gets anyone busted on its o
 them, it tells the police where they are. If the police pick them up within a minute, you get half of what was taken off
 them, $25 at least. They hear who called it in. One tip every 20 seconds. Bots hustle into stars all the time, so
 there's always bounty to hunt.
+
+**Street races.** Every couple of minutes the server runs a race meet. It picks a start line on a wide street and a
+route over the city: four checkpoints and a finish, each 500 to 900 units on from the last. The feed tells everyone,
+and a chequered beam over the rooftops marks the start line. For a minute, drivers can pull up there and press **G**
+to pay $50 and enter. Then it goes: 3, 2, 1, GO. You go through the checkpoints in order, by any streets you like,
+before the clock runs out: the route flat out along the streets, half again, and 15 seconds. A yellow beam marks the
+next checkpoint and the finish is chequered. The fees and a $100 purse go to the first three over the line, 60/30/10
+(70/30 with two finishers, all of it with one). Getting out of the car puts you out of the race, and anyone not at
+the line in a car when it goes gets the $50 back. Everyone sees who won, and how fast, in the feed. The server only
+watches where racers are: they move by the same core rule as everybody, so a race is won on the route and the
+driving.
 
 **Cars** come from Dale's lot, cash only, and Dale delivers to wherever you are: a Compact ($300), a Hatchback ($450),
 a Sedan ($700), a Wagon ($900), a Pickup ($1,200), a Minivan ($1,500), an SUV ($2,200) or an Off-roader ($3,500).
@@ -172,7 +184,7 @@ None of it uses sound files.
 
 three.js comes from `build.sh` (release r170, checked by SHA-256) into `web/vendor/` with its MIT licence and a
 gzipped copy. `?view=x,y[,yaw]` looks at a spot of the city without joining, and `&crowd=N` stands N people and cars
-there; they're for screenshots and checking models. `&cops=N` adds N police cars, and `&shops=x0,y0,x1,y1,v` adds a booth. `?demo` plays by itself (`?demo=cops` hustles until the police come first): it buys the Compact, walks to the
+there; they're for screenshots and checking models. `&cops=N` adds N police cars, and `&shops=x0,y0,x1,y1,v` adds a booth, and `&race=x,y;x,y;…` lays out a race (`&next=k` as a racer heading for point k, `&entered=1` entered and waiting). `?demo` plays by itself (`?demo=cops` hustles until the police come first): it buys the Compact, walks to the
 nearest street, gets in, takes a run and drives about, for trying the driving on a machine with no keyboard (start the
 server with `START_CASH=300` or more).
 
@@ -203,7 +215,7 @@ AmmarServer runs in API mode on `HTTP_PORT` (default `PORT + 1000`, so **8000**)
 | `GET /ws` (upgrade) | the game's WebSocket, handed to `src/ws.c` (see above) |
 | `GET /observatory` | a live heat map of where everyone is, the job, the leaderboard and the server's own numbers |
 | `GET /world.json` | a 100 × 100 density map, the job, the leaderboard |
-| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups |
+| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups, street races run and entries |
 | `GET /health` | `ok` |
 
 API mode answers every request from one event loop thread and one C callback (`src/http.c`). The files in `web/` are
@@ -327,8 +339,8 @@ HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game and ws://�
 
 `run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `HTTP_PORT` (`0` turns AmmarServer
 and with it the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
-and `START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts
-at 0). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
+`START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts
+at 0) and `RACE_COUNTDOWN` (seconds from a street race's announcement to its start, default 60). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
 checkout instead of the pinned commit; CI and the scoring box set neither.
 
 `run.sh` loads `terrain.txt` from this folder (`TERRAIN=/path` loads another, `TERRAIN=open` runs the open map).
@@ -343,17 +355,20 @@ The server refuses to start without a map, so it can never run a different world
 | C→S | `0xAA` | BUY | `u8 car` (1–8). `REJECT(0xAA, 1)` no such car, `REJECT(0xAA, 2)` not enough cash |
 | C→S | `0xAB` | HORN | empty. Only in a car, at most twice a second, otherwise ignored |
 | C→S | `0xB0` | TIP | `u32 id`: tip the police off about that player. `REJECT(0xB0, 1)` not within 150 units (or yourself), `2` no stars, `3` one tip per 20 s |
+| C→S | `0xB4` | RACE | `u8` 1 enter the street race (in a car within 80 units of its start line, $50), 0 pull out before it starts (fee back). `REJECT(0xB4, 1)` no race taking entries, `2` not in a car at the start line, `3` not enough cash, `4` full (16 racers) |
 | C→S | `0xAC` | RUN | `u8` 1 take a run from Dale (or have the current one sent again), 0 call it off. `REJECT(0xAC, 1)` not in a car, or nowhere to send you from here |
 | S→C | `0xA3` | CHAT | `u32 fromId, str text`, to everyone within 150 units of the speaker |
 | S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 extra`, to everyone: `1` a bag of cash, `2` a car bought (`extra` = the car), `3` the job moved, `4` someone picked up by the police (`extra` = the cash they lost) |
 | S→C | `0xA5` | BOARD | `u8 n, n × (u32 id, u64 balance, str name)`, to everyone every 5 s and on join |
-| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you |
+| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you, 9 a race fee paid or given back, 10 race prize money |
 | S→C | `0xA7` | RUN | `u8 state, f32 x, f32 y, u32 dueTick, u32 pay` to the player: `state` 0 called off, 1 on (where to, by when, the base pay), 2 delivered (`pay` with the time bonus), 3 too late |
 | S→C | `0xA9` | HORN | `u32 id`, to everyone within 150 units of the car (the driver too) |
 | S→C | `0xAD` | COPS | `u8 n, n × (u16 id, f32 x, f32 y, u8 heading, u8 state)`: the police cars within 450 units, every tick, unreliable, after STATE and before TICK_END. `heading` is 256ths of a turn; `state` 1 chasing, 2 driving off, plus `0x80` when it's after you. Police cars are not players: they never appear in STATE |
 | S→C | `0xB1` | SHOPS | `u8 n, n × (f32 x0, f32 y0, f32 x1, f32 y1, u8 vertical)`: the body shops' booths, once, on join |
 | S→C | `0xB2` | SHOP | `u8 result, u32 cost` to a driver pulling into a booth: `1` resprayed (heat gone, chase over), `2` not enough cash, `3` a police car can see you, `4` no heat to lose |
 | S→C | `0xB3` | TIP | `u8 what, u32 id, u32 amount`: `1` id called the police on you, `2` your tip about id went in, `3` the police picked id up and `amount` is your bounty |
+| S→C | `0xB5` | RACE | `u8 state, u32 race, u32 startTick, u32 endTick, u16 fee, u16 purse, u8 entrants, u8 n, n × (f32 x, f32 y), u8 m, m × (u32 id, u32 ticks, u32 prize, str name)`, to everyone, and on join while one is on. `state` 1 taking entries (sent again as entrants change), 2 started, 3 over. The points are the start line, the checkpoints and the finish. The results (finishing order, time from the start, prize) come only when it's over |
+| S→C | `0xB6` | RACER | `u8 what, u8 next, u8 place, u32 ticks, u32 amount` to a racer: `what` 1 entered, 2 pulled out, 3 go, 4 through a checkpoint (`next` is the next point), 5 finished (`place`, `ticks` since the start), 6 out of the race (out of the car, or out of time), 7 scratched (not at the line when it went; `amount` back), 8 prize money (`amount`) |
 | S→C | `0xAE` | CHASE | `u8 what, u8 cars, u8 seen, u8 secondsLeft` to the player they're after: `what` 1 after you (every half second; `seen` 1 when one has eyes on you, `secondsLeft` until they give up), 2 you lost them, 3 picked up |
 
 **`flags` byte** (STATE and TICK_END): bits 0–2 are the jacket colour on foot, or the car model − 1 when driving.

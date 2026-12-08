@@ -155,7 +155,8 @@ static uint32_t online = 0;
 static uint32_t nextId = 1;
 static uint64_t rng;
 static uint64_t runRng;
-uint32_t gameStartCash = 0;                 /* where Dale's runs go : its own stream , so USE rolls are not shifted */
+uint32_t gameStartCash = 0;
+uint32_t raceCountdownSecs = 60;            /* a street race goes this long after it's announced ( RACE_COUNTDOWN ) */                 /* where Dale's runs go : its own stream , so USE rolls are not shifted */
 
 static uint8_t  alive[MAX_SLOTS];
 static uint32_t ids[MAX_SLOTS];
@@ -181,6 +182,7 @@ static uint32_t chatCount = 0;
 static struct buf bcast;                /* this tick's frames for everyone */
 static struct buf boardFrame;           /* the latest leaderboard , for players who join */
 static struct buf shopsFrame;           /* where the body shops are , for players who join */
+static struct buf raceFrame;            /* the street race taking entries or running , for players who join */
 
 static uint8_t  layers[MAX_SLOTS+16] __attribute__((aligned(64)));     /* the terrain layer of each slot */
 
@@ -369,6 +371,7 @@ static void add_player(struct session * s,const struct event * e)
   if (boardFrame.len) { buf_bytes(b,boardFrame.p,boardFrame.len); }
   put_wallet(slot,WALLET_JOIN);
   if (shopsFrame.len) { buf_bytes(b,shopsFrame.p,shopsFrame.len); }
+  if (raceFrame.len) { buf_bytes(b,raceFrame.p,raceFrame.len); }
   online++;
 }
 
@@ -1062,6 +1065,329 @@ static void on_tip(uint32_t slot,const struct event * e)
   put_tip(slot,TIP_TAKEN,ids[q],0);
 }
 
+/* ------------------------------------------------------------------ street races
+ * A race meet every couple of minutes. The server picks a start line on a wide street and a route over the city :
+ * four checkpoints and a finish , each leg 500 - 900 units on , and tells everyone ( S_RACE ). For a minute drivers
+ * can pull up at the start line and pay RACE_FEE to enter ( C_RACE 1 ). Then it's go : through the checkpoints in
+ * order , in the car , by any streets you like , before the clock runs out ( the route flat out along the streets ,
+ * half again , and 15 s ). The fees and RACE_PURSE go to the first three over the line , 60 / 30 / 10 ( 70 / 30 with
+ * two finishers , all of it with one ). Getting out of the car is out of the race. A racer is a player like any
+ * other : the core rule moves them , the race only watches where they are. */
+#define RACE_POINTS     6               /* the start line , four checkpoints , the finish */
+#define RACE_MAX        16              /* racers in one race */
+#define RACE_FEE        50
+#define RACE_PURSE      100
+#define RACE_START_R    80.0f           /* how near the start line you have to be to enter , and at the start */
+#define RACE_CP_R       45.0f           /* how near a checkpoint counts as through it */
+#define RACE_FIRST      (40*TICK_HZ)    /* the first meet is announced this long after the server starts */
+#define RACE_GAP        (75*TICK_HZ)    /* and the next one this long after the last is over */
+#define RACE_SHOWN      8               /* results sent */
+
+enum { RACER_IN = 0 , RACER_OUT , RACER_DONE };
+struct racer { uint32_t slot , id , next , doneTick , paid; uint8_t state , place; };
+static struct racer racers[RACE_MAX];
+static uint32_t nRacers = 0 , raceState = 0 , raceNo = 0 , raceStartTick = 0 , raceEndTick = 0 , raceNextAt = RACE_FIRST;
+static uint32_t raceFinishers = 0 , raceDirty = 0;
+static float raceX[RACE_POINTS] , raceY[RACE_POINTS];
+static uint64_t raceRng , statRaces = 0 , statRacers = 0;
+static uint16_t * raceDist = 0;         /* breadth-first scratch over the cells , 0xFFFF = not reached */
+static uint32_t * raceQueue = 0;
+
+/* A cell in the middle of asphalt three cells wide or more : an avenue , a street , or a crossing. */
+static int wide_street(int c,int r)
+{
+  for (int dr=-1; dr<=1; dr++) { for (int dc=-1; dc<=1; dc++) { if (!car_cell(c+dc,r+dr)) { return 0; } } }
+  return 1;
+}
+
+/* The nearest wide-street cell to ( x , y ) , searched in rings , or 0 if there's none within 30 cells. */
+static int race_snap(double x,double y,int * oc,int * orow)
+{
+  const int ac = (int) (x/CELL) , ar = (int) (y/CELL);
+  for (int rr=0; rr<30; rr++)
+  {
+    for (int dr=-rr; dr<=rr; dr++)
+    {
+      for (int dc=-rr; dc<=rr; dc++)
+      {
+        if ( (abs(dc)!=rr) && (abs(dr)!=rr) ) { continue; }
+        if (wide_street(ac+dc,ar+dr)) { *oc = ac+dc; *orow = ar+dr; return 1; }
+      }
+    }
+  }
+  return 0;
+}
+
+/* Cells along the streets from one cell to another ( a car's four-way steps ) , or 0 if it can't be driven. */
+static uint32_t street_cells(int c0,int r0,int c1,int r1)
+{
+  if ( (raceDist==0) || (raceQueue==0) ) { return 0; }
+  memset(raceDist,0xFF,sizeof(uint16_t)*GRID*GRID);
+  uint32_t head = 0 , tail = 0;
+  raceDist[r0*GRID+c0] = 0;
+  raceQueue[tail++] = (uint32_t) (r0*GRID+c0);
+  const uint32_t goal = (uint32_t) (r1*GRID+c1);
+  while (head<tail)
+  {
+    const uint32_t at = raceQueue[head++];
+    if (at==goal) { return raceDist[at]; }
+    const int c = (int) (at % GRID) , r = (int) (at / GRID);
+    static const int dc[4] = { 1 , -1 , 0 , 0 } , dr[4] = { 0 , 0 , 1 , -1 };
+    for (int k=0; k<4; k++)
+    {
+      const int nc = c+dc[k] , nr = r+dr[k];
+      if (!car_cell(nc,nr)) { continue; }
+      const uint32_t n = (uint32_t) (nr*GRID+nc);
+      if (raceDist[n]!=0xFFFF) { continue; }
+      raceDist[n] = (uint16_t) (raceDist[at]+1);
+      raceQueue[tail++] = n;
+    }
+  }
+  return 0;
+}
+
+/* A route : the start line somewhere , then each point 500 - 900 units on from the last , not back near an earlier
+ * one , and not much more winding to drive than it is far. Returns the cells along the streets , or 0. */
+static uint32_t race_route(void)
+{
+  for (int attempt=0; attempt<16; attempt++)
+  {
+    int c,r;
+    if (!race_snap(800.0+8400.0*sm_f64(&raceRng),800.0+8400.0*sm_f64(&raceRng),&c,&r)) { continue; }
+    raceX[0] = ((float) c+0.5f)*CELL;
+    raceY[0] = ((float) r+0.5f)*CELL;
+    uint32_t total = 0;
+    int k = 1;
+    for (; k<RACE_POINTS; k++)
+    {
+      int ok = 0;
+      for (int t=0; (t<48) && (!ok); t++)
+      {
+        const double d = 500.0+400.0*sm_f64(&raceRng) , a = 6.283185307179586*sm_f64(&raceRng);
+        const double x = raceX[k-1]+cos(a)*d , y = raceY[k-1]+sin(a)*d;
+        if ( (x<300.0) || (y<300.0) || (x>9700.0) || (y>9700.0) ) { continue; }
+        int nc,nr;
+        if (!race_snap(x,y,&nc,&nr)) { continue; }
+        const float px = ((float) nc+0.5f)*CELL , py = ((float) nr+0.5f)*CELL;
+        int near = 0;
+        for (int j=0; j<k; j++) { const float ex = px-raceX[j] , ey = py-raceY[j]; if (ex*ex+ey*ey<400.0f*400.0f) { near = 1; } }
+        if (near) { continue; }
+        const int pc = (int) (raceX[k-1]/CELL) , pr = (int) (raceY[k-1]/CELL);
+        const uint32_t cells = street_cells(pc,pr,nc,nr);
+        const double straight = hypot((double) px-raceX[k-1],(double) py-raceY[k-1]);
+        if ( (cells==0) || ((double) cells*CELL>2.0*straight) ) { continue; }
+        raceX[k] = px;
+        raceY[k] = py;
+        total += cells;
+        ok = 1;
+      }
+      if (!ok) { break; }
+    }
+    if (k==RACE_POINTS) { return total; }
+  }
+  return 0;
+}
+
+static void put_racer(uint32_t slot,uint8_t what,const struct racer * q,uint32_t amount)
+{
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_RACER);
+  buf_u8(b,what);
+  buf_u8(b,(uint8_t) (q ? q->next : 0));
+  buf_u8(b,(uint8_t) (q ? q->place : 0));
+  buf_u32(b,( (q!=0) && (raceState>=RACE_ON) ) ? ( (q->state==RACER_DONE) ? q->doneTick : tick ) - raceStartTick : 0);
+  buf_u32(b,amount);
+  frame_end(b,a);
+}
+
+static int racer_order(const void * a,const void * b)
+{
+  const struct racer * x = (const struct racer *) a , * y = (const struct racer *) b;
+  if (x->state!=y->state) { return (x->state==RACER_DONE) ? -1 : (y->state==RACER_DONE) ? 1 : 0; }
+  return (x->place<y->place) ? -1 : (x->place>y->place);
+}
+
+/* S_RACE into raceFrame ( kept for players who join while it's on ) and out to everyone. */
+static void race_broadcast(void)
+{
+  raceFrame.len = 0;
+  struct buf * b = &raceFrame;
+  uint32_t a = frame_begin(b,S_RACE);
+  buf_u8(b,(uint8_t) raceState);
+  buf_u32(b,raceNo);
+  buf_u32(b,raceStartTick);
+  buf_u32(b,raceEndTick);
+  buf_u16(b,RACE_FEE);
+  buf_u16(b,RACE_PURSE);
+  buf_u8(b,(uint8_t) nRacers);
+  buf_u8(b,RACE_POINTS);
+  for (int k=0; k<RACE_POINTS; k++) { buf_f32(b,raceX[k]); buf_f32(b,raceY[k]); }
+  uint32_t shown = 0;
+  if (raceState==RACE_OVER) { for (uint32_t i=0; i<nRacers; i++) { shown += (racers[i].state==RACER_DONE); } }
+  if (shown>RACE_SHOWN) { shown = RACE_SHOWN; }
+  buf_u8(b,(uint8_t) shown);
+  for (uint32_t i=0; i<shown; i++)             /* racers is in finishing order once it's over */
+  {
+    const struct racer * q = &racers[i];
+    const struct player * p = &players[q->slot];
+    const int here = alive[q->slot] && (ids[q->slot]==q->id);
+    buf_u32(b,q->id);
+    buf_u32(b,q->doneTick-raceStartTick);
+    buf_u32(b,q->paid);
+    if (here) { buf_str(b,p->name,p->nameLen); } else { buf_str(b,"",0); }
+  }
+  frame_end(b,a);
+  buf_bytes(&bcast,raceFrame.p,raceFrame.len);
+  raceDirty = 0;
+}
+
+static void race_announce(void)
+{
+  const uint32_t cells = race_route();
+  if (cells==0) { raceNextAt = tick+RACE_GAP; return; }      /* no route this time : try again later */
+  const uint32_t par = (uint32_t) ((double) cells*CELL/STEP);
+  raceNo++;
+  nRacers = 0;
+  raceFinishers = 0;
+  raceState = RACE_OPEN;
+  raceStartTick = tick+raceCountdownSecs*TICK_HZ;
+  raceEndTick = raceStartTick + par + par/2 + 15*TICK_HZ;
+  race_broadcast();
+}
+
+static int racer_here(const struct racer * q) { return alive[q->slot] && (ids[q->slot]==q->id); }
+
+static int at_start_line(uint32_t slot,float r)
+{
+  const float dx = xs[slot]-raceX[0] , dy = ys[slot]-raceY[0];
+  return (layers[slot]==LAYER_CAR) && (dx*dx+dy*dy<=r*r);
+}
+
+static void give_cash(uint32_t slot,uint32_t amount)
+{
+  uint64_t cash = (uint64_t) players[slot].cash + amount;
+  players[slot].cash = (cash>0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t) cash;
+}
+
+static void on_race(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  int mine = -1;
+  for (uint32_t i=0; i<nRacers; i++) { if ( (racers[i].slot==slot) && (racers[i].id==ids[slot]) ) { mine = (int) i; } }
+  if (e->u8==0)
+  {
+    if ( (raceState!=RACE_OPEN) || (mine<0) ) { return; }
+    racers[mine] = racers[--nRacers];
+    give_cash(slot,RACE_FEE);
+    put_wallet(slot,WALLET_RACE);
+    put_racer(slot,RACER_WITHDRAWN,0,RACE_FEE);
+    raceDirty = 1;
+    return;
+  }
+  if (raceState!=RACE_OPEN) { reject(slot,C_RACE,RACE_CLOSED); return; }
+  if (mine>=0) { put_racer(slot,RACER_ENTERED,&racers[mine],RACE_FEE); return; }   /* already in : say so again */
+  if (!at_start_line(slot,RACE_START_R)) { reject(slot,C_RACE,RACE_NOT_HERE); return; }
+  if (p->cash<RACE_FEE) { reject(slot,C_RACE,RACE_BROKE); return; }
+  if (nRacers==RACE_MAX) { reject(slot,C_RACE,RACE_FULL); return; }
+  p->cash -= RACE_FEE;
+  struct racer * q = &racers[nRacers++];
+  memset(q,0,sizeof(*q));
+  q->slot = slot;
+  q->id = ids[slot];
+  q->next = 1;
+  q->state = RACER_IN;
+  put_wallet(slot,WALLET_RACE);
+  put_racer(slot,RACER_ENTERED,q,RACE_FEE);
+  raceDirty = 1;
+}
+
+static void race_over(void)
+{
+  raceState = RACE_OVER;
+  /* the pot : every fee that went to the start , and the purse , to the first three over the line */
+  uint32_t pot = RACE_PURSE , started = 0;
+  for (uint32_t i=0; i<nRacers; i++) { pot += RACE_FEE; started++; }
+  qsort(racers,nRacers,sizeof(struct racer),racer_order);
+  static const uint32_t share1[1] = { 100 } , share2[2] = { 70 , 30 } , share3[3] = { 60 , 30 , 10 };
+  const uint32_t * share = (raceFinishers>=3) ? share3 : (raceFinishers==2) ? share2 : share1;
+  for (uint32_t i=0; (i<raceFinishers) && (i<3); i++)
+  {
+    struct racer * q = &racers[i];
+    q->paid = pot*share[i]/100;
+    if (!racer_here(q)) { continue; }                          /* finished , then left : the prize goes with them */
+    give_cash(q->slot,q->paid);
+    put_wallet(q->slot,WALLET_PRIZE);
+    put_racer(q->slot,RACER_PRIZE,q,q->paid);
+  }
+  if (started>0) { statRaces++; statRacers += started; }
+  race_broadcast();
+  raceFrame.len = 0;                                           /* over : nothing for players who join now */
+  raceState = 0;
+  nRacers = 0;
+  raceNextAt = tick+RACE_GAP;
+}
+
+/* every tick : announce , start , watch the racers through their checkpoints , finish */
+static void race_tick(void)
+{
+  if (raceState==0) { if ((int32_t) (tick-raceNextAt)>=0) { race_announce(); } return; }
+
+  if (raceState==RACE_OPEN)
+  {
+    for (uint32_t i=0; i<nRacers; )                            /* gone : no refund for leaving the server */
+    {
+      if (!racer_here(&racers[i])) { racers[i] = racers[--nRacers]; raceDirty = 1; } else { i++; }
+    }
+    if ((int32_t) (tick-raceStartTick)<0)
+    {
+      if ( raceDirty && (tick % TICK_HZ==0) ) { race_broadcast(); }
+      return;
+    }
+    /* go : whoever's at the start line in a car races , anybody else gets the fee back */
+    for (uint32_t i=0; i<nRacers; )
+    {
+      struct racer * q = &racers[i];
+      if (at_start_line(q->slot,RACE_START_R*1.5f)) { i++; continue; }
+      give_cash(q->slot,RACE_FEE);
+      put_wallet(q->slot,WALLET_RACE);
+      put_racer(q->slot,RACER_SCRATCHED,0,RACE_FEE);
+      racers[i] = racers[--nRacers];
+    }
+    if (nRacers==0) { race_over(); return; }
+    raceState = RACE_ON;
+    for (uint32_t i=0; i<nRacers; i++) { put_racer(racers[i].slot,RACER_GO,&racers[i],0); }
+    race_broadcast();
+    return;
+  }
+
+  /* RACE_ON */
+  uint32_t still = 0;
+  const int late = (int32_t) (tick-raceEndTick)>=0;
+  for (uint32_t i=0; i<nRacers; i++)
+  {
+    struct racer * q = &racers[i];
+    if (q->state!=RACER_IN) { continue; }
+    if (!racer_here(q)) { q->state = RACER_OUT; continue; }
+    if ( (layers[q->slot]!=LAYER_CAR) || late ) { q->state = RACER_OUT; put_racer(q->slot,RACER_DNF,q,0); continue; }
+    const float dx = xs[q->slot]-raceX[q->next] , dy = ys[q->slot]-raceY[q->next];
+    if (dx*dx+dy*dy<=RACE_CP_R*RACE_CP_R)
+    {
+      q->next++;
+      if (q->next==RACE_POINTS)
+      {
+        q->state = RACER_DONE;
+        q->doneTick = tick;
+        q->place = (uint8_t) (++raceFinishers);
+        put_racer(q->slot,RACER_FINISHED,q,0);
+        continue;
+      }
+      put_racer(q->slot,RACER_CHECKPOINT,q,0);
+    }
+    still++;
+  }
+  if (still==0) { race_over(); }
+}
+
 static void on_chat(uint32_t slot,const struct event * e)
 {
   struct player * p = &players[slot];
@@ -1117,6 +1443,7 @@ static void drain(void)
           case EV_HORN  : on_horn((uint32_t) s->slot);    break;
           case EV_RUN   : on_run((uint32_t) s->slot,e);   break;
           case EV_TIP   : on_tip((uint32_t) s->slot,e);   break;
+          case EV_RACE  : on_race((uint32_t) s->slot,e);  break;
         }
         break;
     }
@@ -1185,6 +1512,7 @@ static void simulate(void)
     flags[s] = (uint8_t) (f | (mark << 4));
   }
   statDriving = driving;
+  race_tick();
 
   if (tick % 100==0) { update_board(); }
 }
@@ -1516,6 +1844,8 @@ static void publish(double avgTick,double worstTick,double avgFan,uint32_t late,
   s.sprays = statSprays;
   s.tips = statTips;
   s.bounties = statBounties;
+  s.races = statRaces;
+  s.racers = statRacers;
   const float cellSize = WORLD_SIZE / DENSITY_GRID;
   for (uint32_t i=0; i<maxSlot; i++)
   {
@@ -1552,6 +1882,9 @@ int game_run(uint64_t seed,unsigned int workers)
   runRng = rng ^ 0x5DEECE66DULL;
   copRng = rng ^ 0x9E3779B97F4A7C15ULL;
   shops_init();
+  raceRng = rng ^ 0xC2B2AE3D27D4EB4FULL;
+  raceDist = (uint16_t *) malloc(sizeof(uint16_t)*GRID*GRID);
+  raceQueue = (uint32_t *) malloc(sizeof(uint32_t)*GRID*GRID);
 
   if (workers<1) { workers=1; }
   nWorkers = workers;
