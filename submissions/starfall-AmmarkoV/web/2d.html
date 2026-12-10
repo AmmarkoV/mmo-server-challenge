@@ -53,16 +53,16 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hud"><div id="cash">$0</div><div id="take">take 0</div><div id="stars"></div><div id="car">on foot</div></div>
+<div id="hud"><div id="cash">$0</div><div id="take">take 0</div><div id="stars"></div><div id="car">on foot</div><div id="stash" style="color:#4dffb0;font-size:13px;font-weight:600"></div></div>
 <div id="job" class="panel"><div class="t">the job</div><div id="jobtxt">word's going round…</div></div>
 <div id="board" class="panel"><h3>Biggest takes</h3><div id="rows"></div></div>
 <div id="feed"></div>
 <div id="big"></div>
 <div id="msg" class="panel"></div>
 <div id="chat"><input id="chatin" maxlength="120" placeholder="say something to everyone nearby…"></div>
-<div id="help">WASD move · <b>Space</b> hustle · <b>F</b> get in / out · <b>G</b> enter a street race · <b>B</b> Dale's lot · <b>C</b> guns · <b>1–7</b> weapon · <b>click</b> fire · <b>Z</b> aim · <b>R</b> reload · <b>Enter</b> talk · <b>M</b> map · <b>N</b> sound · wheel zoom · <a href="index.html" style="pointer-events:auto">3D view</a></div>
+<div id="help">WASD move · <b>Space</b> hustle · <b>F</b> get in / out (by a slow car: drag the driver out) · <b>G</b> enter a street race · <b>K</b>/<b>L</b> lockup in/out · <b>B</b> Dale's lot · <b>C</b> guns · <b>1–7</b> weapon · <b>click</b> fire · <b>Z</b> aim · <b>R</b> reload · <b>Enter</b> talk · <b>M</b> map · <b>N</b> sound · wheel zoom · <a href="index.html" style="pointer-events:auto">3D view</a></div>
 <div id="lot" class="panel"><h2>DALE'S LOT</h2><p>"Cash only, no questions. I'll have it waiting at the kerb."</p><div id="cars"></div>
-  <p style="margin:10px 0 0">Number keys buy · <b>F</b> on any road to get in · <b>Esc</b> closes</p></div>
+  <p style="margin:10px 0 0">Number keys buy · <b>F</b> to get in · <b>Esc</b> closes</p></div>
 <div id="guns" class="panel"><h2>UNDER DALE'S COUNTER</h2><p>"One magazine each. Nobody sells ammunition. Look for crates."</p><div id="gunlist"></div>
   <p style="margin:10px 0 0">Number keys buy · <b>Esc</b> closes</p></div>
 <div id="touch"><div id="stick"></div><button class="tbtn" id="thustle" style="bottom:110px">$</button><button class="tbtn" id="tcar" style="bottom:28px">CAR</button>
@@ -91,6 +91,11 @@ const GUNS=[["Fists",0,8,false,"very close"],["Pistol",150,6,false,"cheap , stea
 let myWeapon=0,owned=1,reloading=0,myHp=100,trigger=false,zoomed=false,nextFireAt=0,aimX=0,aimY=0;
 const mags=new Array(7).fill(0),spares=new Array(7).fill(0),hpOf=new Map(),ordnance=new Map(),tracers=[];
 const cops=new Map();let chased=0,shops=[];
+// the armoured van and the lockups ( src/game.c ) : K puts your cash in a lockup , L takes it out
+const S_VAN=0xBF,S_VANPOS=0xC0,C_STASH=0xC1,S_STASH=0xC2,S_LOCKUPS=0xC3;
+let van=null,vanPos=null,stash=0,lockups=[];
+// carjacking : F on foot beside a car going 50 units/s or less
+const C_JACK=0xC4,S_JACK=0xC5,JACK_R=24,JACK_SLOW=50;let jackTarget=0;
 const FINDS=[["loose change","#c9c3b3"],["a wallet","#b98f5a"],["a phone","#8ec9ff"],["a watch","#ffd98a"],
              ["a BRIEFCASE","#ff9de2"],["a BAG OF CASH","#7dde6a"]];
 const CARS=[null,// name , price , length , width , paint ( Out on Parole's own models )
@@ -190,6 +195,20 @@ function onFrame(op,dv,p,n){
         if(!o){o={x,y,tx:x,ty:y,ang:0};cops.set(id,o);}o.tx=x;o.ty=y;o.ang=dv.getUint8(q+10)/256*Math.PI*2;o.seen=now;}break;}
     case S_CHASE:{const w=dv.getUint8(p);chased=w===1?performance.now():0;
       if(w===2)big("LOST THEM","the heat's off , for now","#7dde6a",2600);break;}
+    case S_VAN:{const st=dv.getUint8(p),no=dv.getUint32(p+1,true),fx=dv.getFloat32(p+5,true),fy=dv.getFloat32(p+9,true),tx=dv.getFloat32(p+13,true),ty=dv.getFloat32(p+17,true),
+        hpMax=dv.getUint16(p+21,true),loot=dv.getUint32(p+23,true),due=dv.getUint32(p+27,true),depart=dv.getUint32(p+31,true),by=dv.getUint32(p+35,true);
+      if(st===1){if(!van||van.no!==no){feed("🚚 An armoured van is loading with $"+loot.toLocaleString()+". It pulls out in "+Math.max(0,Math.round((depart-tick)/20))+" s.");vanPos={x:fx,y:fy,tx:fx,ty:fy,ang:0,hp:hpMax};}
+        van={st,no,to:[tx,ty],hpMax,loot,due,depart};}
+      else if(st===2){if(!van)van={no,to:[tx,ty],hpMax,loot,due,depart};van.st=2;if(by===myId)big("YOU CRACKED IT","$"+loot.toLocaleString()+" on the street · every bag's a dye pack","#ffd54a",3200);}
+      else{van=null;vanPos=null;}break;}
+    case S_VANPOS:{const x=dv.getFloat32(p,true),y=dv.getFloat32(p+4,true);if(!vanPos)vanPos={x,y};vanPos.tx=x;vanPos.ty=y;vanPos.ang=dv.getUint8(p+8)/256*Math.PI*2;vanPos.hp=dv.getUint16(p+9,true);break;}
+    case S_STASH:{stash=dv.getUint32(p,true);const moved=dv.getUint32(p+4,true),w=dv.getUint8(p+8);
+      if(w===1)big("STASHED","$"+moved.toLocaleString()+" in the lockup · busts and knockouts can't touch it","#4dffb0",2600);
+      else if(w===2)say("You took $"+moved.toLocaleString()+" out of the lockup.");else if(w===3)say("Dale took $"+moved.toLocaleString()+" out of your lockup.");updateHud();break;}
+    case S_JACK:{const w=dv.getUint8(p),nm=names.get(dv.getUint32(p+1,true))||"somebody",now_=dv.getUint8(p+5),was=dv.getUint8(p+6),car=c=>c&&CARS[c]?"the "+CARS[c][0]:"nothing";
+      if(w===1){play("door",0.9,1.25);big("CARJACKED","you pulled "+nm+" out of "+car(now_)+". Drive."+(was?" They've got your "+CARS[was][0]+".":""),"#ffcf6b",3200);}
+      else{play("punch",0.8,0.9);big("CARJACKED",nm+" dragged you out and took "+car(was)+(now_?". They left you their "+CARS[now_][0]:"")+". Press T to tip the police off.","#ff4d4d",4200);}break;}
+    case S_LOCKUPS:{lockups=[];for(let i=0,q=p+1;i<dv.getUint8(p);i++,q+=8)lockups.push([dv.getFloat32(q,true),dv.getFloat32(q+4,true)]);break;}
     case S_SHOPS:{shops=[];for(let i=0,q=p+1;i<dv.getUint8(p);i++,q+=17)shops.push([dv.getFloat32(q,true),dv.getFloat32(q+4,true),dv.getFloat32(q+8,true),dv.getFloat32(q+12,true)]);break;}
     case S_SHOP:{const r=dv.getUint8(p),cost=dv.getUint32(p+1,true);
       if(r===1){big("CLEAN SLATE","a respray for $"+cost+" · nobody's looking for you now","#ff7ad9",2800);chased=0;}
@@ -230,6 +249,7 @@ function onFrame(op,dv,p,n){
     case S_STATE:{const cnt=dv.getUint16(p+4,true);let q=p+6;const now=performance.now();
       for(let i=0;i<cnt;i++,q+=13){const id=dv.getUint32(q,true),x=dv.getFloat32(q+4,true),y=dv.getFloat32(q+8,true),f=dv.getUint8(q+12);
         let o=others.get(id);if(!o){o={x,y,tx:x,ty:y,flags:f,ang:hash(id,1)*6.28,step:0,bubble:"",bubbleUntil:0};others.set(id,o);}
+        else if(o.seen){const dt=(now-o.seen)/1000;if(dt>0.01&&dt<1){const v=Math.hypot(x-o.tx,y-o.ty)/dt;o.spd=o.spd===undefined?v:o.spd*0.5+v*0.5;}}
         o.tx=x;o.ty=y;o.flags=f;o.seen=now;}
       break;}
     case S_LEAVE:{const cnt=dv.getUint16(p+4,true);for(let i=0;i<cnt;i++){const id=dv.getUint32(p+6+i*4,true);others.delete(id);hpOf.delete(id);}break;}
@@ -238,10 +258,12 @@ function onFrame(op,dv,p,n){
     case S_TICK_END:{tick=dv.getUint32(p,true);me.tx=dv.getFloat32(p+8,true);me.ty=dv.getFloat32(p+12,true);me.flags=dv.getUint8(p+16);
       const l=dv.getUint8(p+17);if(l!==layer){layer=l;play("door",0.5);updateHud();}else updateStars();break;}
     case S_REJECT:{const o=dv.getUint8(p),r=dv.getUint8(p+1);
-      if(o===C_LAYER&&r===16)say(layer?"You can only get out where you can stand.":"Cars stay on the asphalt. Find a road.");
+      if(o===C_LAYER&&r===16)say(layer?"You can only get out where you can stand.":"Not here: you can only drive where you could walk.");
       else if(o===C_LAYER&&r===17)say("You need wheels first. Press B for Dale's lot.");
       else if(o===C_BUY&&r===2)say("Dale doesn't do credit. Not enough cash.");
       else if(o===C_ARMS)say(r===2?"Not enough cash for that.":"You've got one of those already.");
+      else if(o===C_JACK)say(r===3?"They're moving too fast to get the door open.":r===4?"Step out onto the road beside it.":r===5?"Not now. They've only just got in, or you've only just jacked one.":r===1?"Get out of the car first.":"Nobody in a car within reach.",1800);
+      else if(o===C_STASH)say(r===2?"Not with stars on you. Lose the heat first.":r===3?"Nothing to move.":"Find a lockup first: the green doors.");
       else if(o===C_SHOOT){trigger=false;say(r===1?"Not from the car.":r===2?"Get your breath back first.":"Empty. Find an ammo crate, or knock somebody out.",1500);}
       else if(o===C_RACE)say(r===1?"No race is taking entries right now.":r===3?"You can't afford the entry.":r===4?"The race is full.":"Pull up at the start line, in your car, to enter.");break;}
     case S_CHAT:{const id=dv.getUint32(p,true);const [t]=rstr(dv,p+4);
@@ -251,6 +273,9 @@ function onFrame(op,dv,p,n){
       else if(type===1)feed("💰 "+nm+" just walked off with a BAG OF CASH");
       else if(type===2&&CARS[extra])feed("🚗 "+nm+" drove a "+CARS[extra][0]+" off Dale's lot");
       else if(type===4)feed("🚨 "+nm+" got picked up by the police with $"+extra.toLocaleString()+" on them");
+      else if(type===6)feed("💥 "+nm+" cracked the armoured van · $"+(extra*10).toLocaleString()+" on the street");
+      else if(type===8&&CARS[extra])feed("🔑 "+nm+" pulled somebody out of a "+CARS[extra][0]+" and drove off in it");
+      else if(type===7)feed("🚚 The armoured van got through.");
       else if(type===3)feed("📞 Word is there's a job going down in "+(jobKind?KIND_NAME[jobKind]:"the city")+".");break;}
     case S_BOARD:{const cnt=dv.getUint8(p);let q=p+1,html="";
       for(let i=0;i<cnt;i++){const id=dv.getUint32(q,true),b=dv.getBigUint64(q+4,true);const [nm,q2]=rstr(dv,q+12);q=q2;
@@ -260,7 +285,7 @@ function onFrame(op,dv,p,n){
       const lost=cash-c;cash=c;heat=h;
       if(why===3){big("BUSTED","they took $"+lost.toLocaleString()+" off you","#ff4d4d",3200);play("punch",0.8);}
       if(why===5){big("PICKED UP","the police took $"+lost.toLocaleString()+" off you","#ff4d4d",3200);play("punch",0.9);}
-      if(why===2){play("ui",0.7);if(car!==myCar)big("NEW WHEELS","a "+CARS[car][0]+", waiting at the kerb. F on a road to get in.","#7dde6a",2600);}
+      if(why===2){play("ui",0.7);if(car!==myCar)big("NEW WHEELS","a "+CARS[car][0]+", waiting at the kerb. F to get in.","#7dde6a",2600);}
       myCar=car;updateHud();renderLot();break;}
   }
 }
@@ -278,8 +303,8 @@ function showFind(o){
   updateHud();}
 function stars(f){const m=(f>>4)&7;return m<=5?m:0;}
 function updateStars(){const n=stars(me.flags);let s="";for(let i=0;i<5;i++)s+=i<n?"<b>★</b>":"★";if($("stars").innerHTML!==s)$("stars").innerHTML=s;}
-function updateHud(){$("cash").textContent="$"+cash.toLocaleString();$("take").textContent="take "+balance.toLocaleString();
-  $("car").textContent=layer===1&&myCar?"driving the "+CARS[myCar][0]+" · heat cools fast":myCar?"your "+CARS[myCar][0]+" is a phone call away · F on a road":"on foot";updateStars();}
+function updateHud(){$("cash").textContent="$"+cash.toLocaleString();$("take").textContent="take "+balance.toLocaleString();$("stash").textContent=stash>0?"lockup $"+stash.toLocaleString():"";
+  $("car").textContent=layer===1&&myCar?"driving the "+CARS[myCar][0]+" · heat cools fast":myCar?"your "+CARS[myCar][0]+" is a phone call away · F to get in":"on foot";updateStars();}
 function updateJob(){jobKind=districtAt(hot.x,hot.y);}
 
 // ---------------------------------------------------------------- Dale's lot
@@ -308,6 +333,7 @@ function healthBar(o,hp){g.fillStyle="#000b";g.fillRect(o.x-9,o.y+18,18,3);g.fil
 function drawOrdnance(now){
   for(const [k,o] of ordnance){if(now>o.until){ordnance.delete(k);continue;}
     if(o.kind===1){g.fillStyle="#9bd14a";g.fillRect(o.x-4,o.y-3,8,6);g.strokeStyle="#1d2a10";g.lineWidth=1;g.strokeRect(o.x-4,o.y-3,8,6);}
+    else if(o.kind===4){g.fillStyle="#2c4f2a";g.fillRect(o.x-3.5,o.y-3,7,6);g.strokeStyle=Math.floor(now/160)%2?"#ff3a2a":"#7a1a10";g.lineWidth=1.5;g.strokeRect(o.x-3.5,o.y-3,7,6);}
     else{g.fillStyle=o.kind===3?"#ffd54a":"#ffb040";g.beginPath();g.arc(o.x,o.y,o.kind===3?4:2.5,0,7);g.fill();}}
   for(let i=tracers.length-1;i>=0;i--){const t=tracers[i];if(now>t.until){tracers.splice(i,1);continue;}
     if(t.blast){g.fillStyle="#ff9c3acc";g.beginPath();g.arc(t.x,t.y,30,0,7);g.fill();}
@@ -332,7 +358,7 @@ function updateDir(){
   if(dx!==lastDir[0]||dy!==lastDir[1]){lastDir=[dx,dy];send(frame(C_MOVE,[["u32",moveSeq++],["f32",dx],["f32",dy]]));}
 }
 function hustle(){const now=performance.now();if(now-lastUseAt<1000)return;lastUseAt=now;send(frame(C_USE,[["u32",useSeq++]]));}
-function carToggle(){if(!myCar&&layer===0){say("You need wheels first. Press B for Dale's lot.");return;}send(frame(C_LAYER,[["u32",layerSeq++],["u8",layer?0:1]]));}
+function carToggle(){if(layer===0&&jackTarget){send(frame(C_JACK,[["u32",jackTarget]]));return;}if(!myCar&&layer===0){say("You need wheels first. Press B for Dale's lot.");return;}send(frame(C_LAYER,[["u32",layerSeq++],["u8",layer?0:1]]));}
 const chatBox=$("chat"),chatIn=$("chatin");
 addEventListener("keydown",e=>{
   if($("join").style.display!=="none")return;
@@ -351,6 +377,7 @@ addEventListener("keydown",e=>{
   if(k==="enter"){chatBox.style.display="block";chatIn.focus();keys.clear();updateDir();e.preventDefault();return;}
   if(k===" "||k==="e"){hustle();e.preventDefault();return;}
   if(k==="f"){if(!e.repeat)carToggle();return;}
+  if(k==="k"||k==="l"){if(!e.repeat)send(frame(C_STASH,[["u8",k==="k"?1:0]]));return;}
   if(k==="g"){if(!e.repeat){if(!race||race.st!==1)say("No race is taking entries right now.");else send(frame(C_RACE,[["u8",racer&&racer.in?0:1]]));}return;}
   if(k==="b"){toggleGuns(false);toggleLot();return;}
   if(k==="m"){showMap=!showMap;return;}
@@ -608,6 +635,17 @@ function draw(now){
     g.fillStyle=(ph?"#ff202022":"#2a5cff22");g.beginPath();g.arc(0,0,34,0,7);g.fill();g.restore();}
   for(let i=sparks.length-1;i>=0;i--){const p=sparks[i];p.x+=p.vx;p.y+=p.vy;p.vy+=0.06;p.life-=0.02;
     if(p.life<=0){sparks.splice(i,1);continue;}g.fillStyle=p.c;g.globalAlpha=p.life;g.fillRect(p.x-1,p.y-1,2,2);g.globalAlpha=1;}
+  // the lockups : green doors with a ring in front ; the armoured van : a long steel box with amber beacons
+  for(const [x,y] of lockups){g.strokeStyle="#4dffb0";g.globalAlpha=0.5;g.lineWidth=2;g.beginPath();g.arc(x,y,35,0,7);g.stroke();g.globalAlpha=1;
+    g.fillStyle="#1f6f5a";g.fillRect(x-9,y-5,18,10);g.fillStyle="#eafff6";g.font="700 5px system-ui";g.textAlign="center";g.fillText("LOCKUP",x,y+2);g.textAlign="left";}
+  if(van&&vanPos){vanPos.x+=(vanPos.tx-vanPos.x)*0.25;vanPos.y+=(vanPos.ty-vanPos.y)*0.25;const L=30,Wd=12.5,ph=Math.floor(now/260)%2;
+    g.save();g.translate(vanPos.x,vanPos.y);g.rotate(vanPos.ang);g.fillStyle="#00000055";rr(-L/2+2,-Wd/2+3,L,Wd,2);g.fillStyle="#5b6673";rr(-L/2,-Wd/2,L,Wd,2);
+    g.fillStyle="#1d4f8f";g.fillRect(-L/2+2,-1.5,L*0.6,3);g.fillStyle="#1d2834";g.fillRect(L/2-6,-Wd/2+1,3,Wd-2);
+    if(van.st!==2){g.fillStyle=ph?"#ffa000":"#4a2a00";g.fillRect(L/2-9,-3,2,2);g.fillRect(L/2-9,1,2,2);}else{g.fillStyle="#ffc040";g.fillRect(-L/2-1,-Wd/2+1,2,Wd-2);}
+    g.restore();
+    const pct=van.st===2?0:(vanPos.hp??van.hpMax)/van.hpMax;g.fillStyle="#000b";g.fillRect(vanPos.x-16,vanPos.y-22,32,4);
+    g.fillStyle=pct>0.6?"#5fd04a":pct>0.3?"#ffb020":"#ff4034";g.fillRect(vanPos.x-15.5,vanPos.y-21.5,31*pct,3);
+    g.fillStyle="#cfe6ff";g.font="800 8px system-ui";g.textAlign="center";g.fillText(van.st===2?"THE VAN'S OPEN":tick<van.depart?"ARMOURED VAN · LOADING":"ARMOURED VAN",vanPos.x,vanPos.y-25);g.textAlign="left";}
   drawOrdnance(now);
   drawNight(night,now,s);
   g.setTransform(s,0,0,s,W*dpr/2-cx*s,H*dpr/2-cy*s);
@@ -622,6 +660,16 @@ function draw(now){
     const txt=race.st===1?`🏁 STREET RACE · goes in ${Math.max(0,Math.ceil((race.start-tick)/20))} s · ${race.entrants} entered · `+(racer&&racer.in?"you're in · G pulls out":`start ${Math.round(Math.hypot(dx,dy))} units ${compass(dx,dy)} · G at the line ($${race.fee})`):
       racing?`🏁 ${k===last?"THE FINISH":"CHECKPOINT "+k+" of "+(last-1)} · ${Math.round(Math.hypot(dx,dy))} units ${compass(dx,dy)} · ${((tick-race.start)/20).toFixed(1)} s`:`🏁 street race on · ${race.entrants} out`;
     g.setTransform(dpr,0,0,dpr,0,0);g.font="700 13px system-ui";g.textAlign="center";g.fillStyle="#ffffff";g.fillText(txt,W/2,chased&&now-chased<1600?118:96);g.textAlign="left";}
+  if(van&&vanPos){const dx=vanPos.x-me.x,dy=vanPos.y-me.y,where=`${Math.round(Math.hypot(dx,dy))} units ${compass(dx,dy)}`;
+    const txt=van.st===2?`💥 THE VAN'S OPEN · $${van.loot.toLocaleString()} on the street · ${where}`:tick<van.depart?`🚚 ARMOURED VAN loading · pulls out in ${Math.ceil((van.depart-tick)/20)} s · $${van.loot.toLocaleString()} · ${where}`:
+      `🚚 ARMOURED VAN · armour ${Math.round(100*(vanPos.hp??van.hpMax)/van.hpMax)}% · ${where}`;
+    g.setTransform(dpr,0,0,dpr,0,0);g.font="700 13px system-ui";g.textAlign="center";g.fillStyle="#8fc6ff";g.fillText(txt,W/2,140);g.textAlign="left";}
+  jackTarget=0;if(myId&&layer===0){let bd=JACK_R,best=null;for(const [id,o] of others){if(!(o.flags&0x80))continue;const d=Math.hypot(o.x-me.x,o.y-me.y);if(d<bd){bd=d;best=o;jackTarget=id;}}
+    if(best){const m=CARS[(best.flags&7)+1],fast=(best.spd||0)>JACK_SLOW;g.setTransform(dpr,0,0,dpr,0,0);g.font="700 13px system-ui";g.textAlign="center";g.fillStyle=fast?"#ff8a6b":"#ffcf6b";
+      g.fillText(fast?"🔑 too fast to get the door open":`🔑 F · drag ${names.get(jackTarget)||"them"} out of the ${m?m[0]:"car"}`,W/2,H-130);g.textAlign="left";}}
+  {const nl=lockups.find(([x,y])=>Math.hypot(x-me.x,y-me.y)<=35);
+    if(nl){g.setTransform(dpr,0,0,dpr,0,0);g.font="700 13px system-ui";g.textAlign="center";g.fillStyle="#4dffb0";
+      g.fillText(`🔒 LOCKUP · K put $${cash.toLocaleString()} away`+(stash?` · L take $${stash.toLocaleString()} out`:""),W/2,H-110);g.textAlign="left";}}
   requestAnimationFrame(draw);
 }
 function drawHud(now){
@@ -639,6 +687,8 @@ function drawHud(now){
   g.strokeStyle="#3a3f4c";g.lineWidth=1;g.strokeRect(x-4,y-4,m+8,m+8);
   const sc=m/WORLD;
   g.fillStyle="#ffcf6b";g.globalAlpha=0.4+0.3*Math.sin(now/250);g.beginPath();g.arc(x+hot.x*sc,y+hot.y*sc,Math.max(4,hot.r*sc),0,7);g.fill();g.globalAlpha=1;
+  g.fillStyle="#4dffb0";for(const [lx,ly] of lockups)g.fillRect(x+lx*sc-2,y+ly*sc-2,4,4);
+  if(van&&vanPos){const ph=Math.floor(now/250)%2;g.fillStyle=van.st===2?(ph?"#ffd54a":"#ff8a3a"):(ph?"#4da3ff":"#e8f2ff");g.fillRect(x+vanPos.x*sc-3.5,y+vanPos.y*sc-3.5,7,7);}
   g.fillStyle="#fff";g.beginPath();g.arc(x+me.x*sc,y+me.y*sc,big?4:2.5,0,7);g.fill();
   if(big){g.font="12px system-ui";g.fillStyle="#e8e4da";g.textAlign="left";g.fillText("the city of Out on Parole · M closes",x,y-10);}
 }

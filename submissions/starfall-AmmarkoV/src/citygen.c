@@ -18,11 +18,12 @@
  *               the warehouses ( 'W' ) , the police station ( 'X' ) and the hospital ( 'H' ) ; everything
  *               else , yards , plazas , parks and sand , is open on foot
  *
- * terrain.txt ( docs/CORE.md -> Terrain ) :  '3' asphalt ( on foot or in a car ) , '1' on foot only , '0' solid.
+ * terrain.txt ( docs/CORE.md -> Terrain ) :  '3' open ( on foot or in a car : streets , yards , plazas , parks ,
+ * sand ) , '0' solid. roads.txt ( the game's own , not the core's ) : '1' where it's asphalt , '0' elsewhere.
  * Layer 0 ( on foot ) is free , layer 1 ( a car ) is locked until the player buys one. The tool checks every
  * validity rule of the core before it writes anything , and fails if the map would break one.
  *
- *   citygen <outonparole/src/world.c> <terrain.txt out> <city.json out> <source label>
+ *   citygen <outonparole/src/world.c> <terrain.txt out> <roads.txt out> <city.json out> <source label>
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,7 @@
 #define T_ROAD  0x3
 
 static uint8_t cells[GRID*GRID];
+static uint8_t roads[GRID*GRID];       /* 1 : asphalt ( roads.txt ) */
 
 /* ------------------------------------------------------------------ reading world.c */
 static char * slurp(const char * path)
@@ -351,8 +353,10 @@ static int validate(void)
   if (footReached!=foot) { fprintf(stderr,"citygen: on foot , only %ld of %ld cells can be reached\n",footReached,foot); bad = 1; }
   free(seen); free(q);
 
-  fprintf(stderr,"citygen: %d solid buildings , %.2f%% of cells solid , %.1f%% asphalt , %ld states all connected\n",
-          nsolids,100.0*frac,100.0*road/(GRID*GRID),states);
+  long asphalt = 0;
+  for (int i=0; i<GRID*GRID; i++) { asphalt += roads[i]; }
+  fprintf(stderr,"citygen: %d solid buildings , %.2f%% of cells solid , %.1f%% drivable , %.1f%% asphalt , %ld states all connected\n",
+          nsolids,100.0*frac,100.0*road/(GRID*GRID),100.0*asphalt/(GRID*GRID),states);
   return !bad;
 }
 
@@ -365,6 +369,18 @@ static void write_terrain(const char * path)
   for (int r=0; r<GRID; r++)
   {
     for (int c=0; c<GRID; c++) { fputc("0123456789ABCDEF"[cells[r*GRID+c]],f); }
+    fputc('\n',f);
+  }
+  fclose(f);
+}
+
+static void write_roads(const char * path)
+{
+  FILE * f = fopen(path,"w");
+  if (f==0) { fprintf(stderr,"citygen: cannot write %s\n",path); exit(1); }
+  for (int r=0; r<GRID; r++)
+  {
+    for (int c=0; c<GRID; c++) { fputc(roads[r*GRID+c] ? '1' : '0',f); }
     fputc('\n',f);
   }
   fclose(f);
@@ -404,7 +420,7 @@ static void write_json(const char * path,const char * source)
 
 int main(int argc,char ** argv)
 {
-  if (argc!=5) { fprintf(stderr,"usage : citygen <outonparole/src/world.c> <terrain.txt> <city.json> <source label>\n"); return 1; }
+  if (argc!=6) { fprintf(stderr,"usage : citygen <outonparole/src/world.c> <terrain.txt> <roads.txt> <city.json> <source label>\n"); return 1; }
   char * src = slurp(argv[1]);
 
   find_layout(src);
@@ -426,9 +442,13 @@ int main(int argc,char ** argv)
   arterials(cols,ax,xmin,xmax,sw,hwAv,hwSt);
   arterials(rows,az,zmin,zmax,sw,hwAv,hwSt);
   build();
+  /* A car goes anywhere you can walk : a lawn , a plaza , the sand. Which cells are asphalt goes to roads.txt , for
+   * the game's own drivers ( the police , the armoured van ) and its street races , body shops and lockups. */
+  for (int i=0; i<GRID*GRID; i++) { roads[i] = (uint8_t) (cells[i]==T_ROAD); if (cells[i]==T_FOOT) { cells[i] = T_ROAD; } }
   if (!validate()) { fprintf(stderr,"citygen: the map breaks the core's terrain rules , nothing written\n"); return 1; }
   write_terrain(argv[2]);
-  write_json(argv[3],argv[4]);
+  write_roads(argv[3]);
+  write_json(argv[4],argv[5]);
   free(src);
   return 0;
 }

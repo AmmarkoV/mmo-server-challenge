@@ -65,12 +65,13 @@ else
   OUTONPAROLE_LABEL="shaydex-codes/outonparole@$OUTONPAROLE_COMMIT"
 fi
 
-# The city : terrain.txt ( which the bots load too ) and web/city.json are committed , and this checks that the
+# The city : terrain.txt ( which the bots load too ) , roads.txt ( where the asphalt is , for the game's own
+# drivers ) and web/city.json are committed , and this checks that the
 # pinned commit still gives exactly them. REGEN_CITY=1 writes them anew instead ( after moving the pin ).
 cc -std=gnu11 -O2 -Wall -Wextra -o "$BUILD/citygen" src/citygen.c -lm
-"$BUILD/citygen" "$OUTONPAROLE/src/world.c" "$BUILD/terrain.txt" "$BUILD/city.json" "$OUTONPAROLE_LABEL"
+"$BUILD/citygen" "$OUTONPAROLE/src/world.c" "$BUILD/terrain.txt" "$BUILD/roads.txt" "$BUILD/city.json" "$OUTONPAROLE_LABEL"
 mkdir -p web
-for pair in "terrain.txt:terrain.txt" "city.json:web/city.json"; do
+for pair in "terrain.txt:terrain.txt" "roads.txt:roads.txt" "city.json:web/city.json"; do
   gen="$BUILD/${pair%%:*}" ; dst="${pair#*:}"
   if [ ! -f "$dst" ] || [ "${REGEN_CITY:-0}" = 1 ]; then
     cp "$gen" "$dst"

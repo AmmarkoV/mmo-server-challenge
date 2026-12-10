@@ -3,9 +3,9 @@
  * each a bitmask of the layers allowed there. build.sh generates terrain.txt from the pinned Out on Parole
  * commit ( src/citygen.c ) , and the bots load the very same file.
  *
- *   '3'  asphalt : on foot ( layer 0 ) or in a car ( layer 1 )
- *   '1'  pavement , yards , plazas , parks : on foot only
+ *   '3'  anywhere open ( streets , pavement , yards , plazas , parks , sand ) : on foot ( layer 0 ) or in a car ( 1 )
  *   '0'  a solid building
+ * Which of the open cells are asphalt is in roads.txt , for the game's own drivers ( terrain_load_roads ).
  *
  * Also the two places the hotspot path meets the map : a draw that lands on a cell no hotspot layer allows is
  * drawn again , and after 1,000 misses the hotspot goes to the centre of the nearest cell that allows one
@@ -17,6 +17,7 @@
 #include <math.h>
 
 uint8_t terrainCells[GRID*GRID+TERRAIN_PAD];
+uint8_t roadCells[GRID*GRID];
 uint8_t terrainFree = 0xF;
 uint8_t terrainHot  = 0xF;
 
@@ -26,6 +27,37 @@ static int hexval(char c)
   if ( (c>='A') && (c<='F') ) { return c-'A'+10; }
   if ( (c>='a') && (c<='f') ) { return c-'a'+10; }
   return -1;
+}
+
+/* roads.txt : 400 lines of 400 '0' / '1' , which cells are asphalt. The core map lets a car on lawns , plazas and
+ * sand too , so the game's own drivers ( the police , the armoured van ) and the street races , body shops and
+ * lockups need to know where the streets are. Not part of the core : the bots never read it. */
+int terrain_load_roads(const char * path)
+{
+  for (int i=0; i<GRID*GRID; i++) { roadCells[i] = (uint8_t) ((terrainCells[i]>>LAYER_CAR) & 1u); }
+  FILE * f = fopen(path,"rb");
+  if (f==0) { return 0; }
+  static uint8_t rows[GRID*GRID];
+  char line[1024];
+  int row = 0 , bad = 0;
+  while ( (row<GRID) && fgets(line,sizeof(line),f) )
+  {
+    size_t n = strcspn(line,"\r\n");
+    if (n==0) { continue; }
+    if (n!=GRID) { bad = 1; break; }
+    for (int c=0; c<GRID; c++)
+    {
+      if ( (line[c]!='0') && (line[c]!='1') ) { bad = 1; break; }
+      rows[row*GRID+c] = (uint8_t) (line[c]=='1');
+      if ( rows[row*GRID+c] && (!((terrainCells[row*GRID+c]>>LAYER_CAR) & 1u)) ) { bad = 1; break; }   /* a road no car may use */
+    }
+    if (bad) { break; }
+    row++;
+  }
+  fclose(f);
+  if ( bad || (row!=GRID) ) { fprintf(stderr,"starfall: %s is not 400 rows of 400 '0' / '1' that the terrain map lets a car on\n",path); return -1; }
+  memcpy(roadCells,rows,sizeof(rows));
+  return 1;
 }
 
 void terrain_open(void)

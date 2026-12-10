@@ -107,7 +107,46 @@
 #define S_SHOT          0xBD            /* u32 id , u8 weapon , f32 x , f32 y , f32 ex , f32 ey : to everyone near the shooter */
 #define S_ORDNANCE      0xBE            /* u8 n , n x ( u8 kind , u16 id , f32 x , f32 y ) : ammo crates , rockets and dropped cash near you */
 
-#define WEAPONS         7               /* 0 fists , 1 pistol , 2 SMG , 3 shotgun , 4 rifle , 5 sniper , 6 launcher */
+/* the armoured van , and the lockups */
+#define S_VAN           0xBF            /* u8 state , u32 van , f32 fromX , f32 fromY , f32 toX , f32 toY , u16 hpMax , u32 loot ,
+                                         * u32 dueTick , u32 departTick , u32 by , str name : to everyone , and on join while
+                                         * it's out ( loading till departTick , shut tight )                                  */
+#define S_VANPOS        0xC0            /* f32 x , f32 y , u8 heading , u16 hp : unreliable , every tick within 450 , twice a
+                                         * second further off ( after STATE , before TICK_END )                              */
+#define C_STASH         0xC1            /* u8 1 put all your cash in the lockup , 0 take it all out                       */
+#define S_STASH         0xC2            /* u32 stashed , u32 moved , u8 why : to the player                               */
+#define S_LOCKUPS       0xC3            /* u8 n , n x ( f32 x , f32 y ) : the lockups , once , on join                    */
+#define VAN_OUT         1               /* S_VAN states : loading at ( fromX , fromY ) , then on its way to ( toX , toY )   */
+#define VAN_CRACKED     2               /* by `by` ( name ) : the cash is on the street                                    */
+#define VAN_SAFE        3               /* it got there : nobody gets anything                                             */
+#define VAN_GONE        0               /* the wreck is towed away                                                         */
+#define STASH_IN        1               /* S_STASH why : put in                                                            */
+#define STASH_OUT       2               /* taken out                                                                       */
+#define STASH_DALE      3               /* Dale took what your cash didn't cover out of it                                 */
+#define STASH_JOIN      0
+#define STASH_NOT_HERE  1               /* REJECT( C_STASH , reason ) : not at a lockup                                    */
+#define STASH_HOT       2               /* not with a star on you : the lockup's no good if they follow you there          */
+#define STASH_NOTHING   3               /* nothing to move                                                                 */
+#define ORD_HOTCASH     4               /* S_ORDNANCE kind : a bag out of the van ( a dye pack : heat when you take it )   */
+#define FEED_VAN_CRACKED 6              /* somebody cracked the van : extra = the cash in it ( in tens )                    */
+#define FEED_VAN_SAFE   7               /* the van got there : id 0                                                        */
+#define WALLET_STASH    14              /* cash into or out of the lockup                                                  */
+
+/* carjacking */
+#define C_JACK          0xC4            /* u32 id : pull them out of their car and drive off in it ( on foot , on the road ,
+                                         * within 24 of a car going 50 units/s or less )                                     */
+#define S_JACK          0xC5            /* u8 what , u32 id , u8 carNow , u8 carBefore : to both of them                    */
+#define JACK_TOOK       1               /* S_JACK what : you pulled id out and drove off in their car                         */
+#define JACK_LOST       2               /* id pulled you out : they left you carNow ( theirs , or nothing )                  */
+#define JACK_NOT_FOOT   1               /* REJECT( C_JACK , reason ) : you're in a car , or knocked out                       */
+#define JACK_NOT_NEAR   2               /* nobody in a car within reach                                                       */
+#define JACK_TOO_FAST   3               /* they're moving too fast to get a door open                                         */
+#define JACK_NOT_ROAD   4               /* stand on the road beside it                                                        */
+#define JACK_NOT_NOW    5               /* they were just jacked or just arrived , or you jacked a car a moment ago          */
+#define FEED_JACK       8               /* somebody jacked a car : extra = the car                                            */
+#define WALLET_JACK     15              /* a carjacking changed your car ( and heat )                                         */
+
+#define WEAPONS         7              /* 0 fists , 1 pistol , 2 SMG , 3 shotgun , 4 rifle , 5 sniper , 6 launcher */
 #define HP_MAX          100
 #define HEALTH_HURT     1               /* S_HEALTH what : hit by `by`                                  */
 #define HEALTH_DOWN     2               /* knocked out by `by` : hp is full again , protected a while   */
@@ -269,6 +308,8 @@ static inline void wr_u32(uint8_t * p,uint32_t v) { memcpy(p,&v,4); }
 static inline void wr_u64(uint8_t * p,uint64_t v) { memcpy(p,&v,8); }
 
 int64_t now_ns(void);
+int64_t thread_cpu_ns(void);
+extern unsigned int rxThreads,nrxThreads;
 
 /* ------------------------------------------------------------------ sessions ( net.c ) */
 
@@ -338,7 +379,9 @@ enum
   EV_SHOOT,
   EV_WEAPON,
   EV_RELOAD,
-  EV_ARMS
+  EV_ARMS,
+  EV_STASH,
+  EV_JACK
 };
 
 struct event
@@ -391,14 +434,17 @@ struct tx * tx_new(void);
 uint32_t tx_client(struct tx * t,struct session * s,const uint8_t * rel,uint32_t relLen,const uint8_t * unrel,uint32_t unrelLen,uint32_t tick);
 void tx_flush(struct tx * t);
 uint64_t tx_take_send_ns(struct tx * t);
+uint64_t tx_take_send_cpu_ns(struct tx * t);
 uint64_t tx_send_ns(const struct tx * t);
 
 /* ------------------------------------------------------------------ the terrain map ( terrain.c ) */
 #define TERRAIN_PAD 64                  /* spare bytes past the map : the SIMD movement reads 4 at a time */
 extern uint8_t terrainCells[GRID*GRID+TERRAIN_PAD];
+extern uint8_t roadCells[GRID*GRID];     /* 1 : asphalt ( roads.txt ) , for the police , the van , races , shops and lockups */
 extern uint8_t terrainFree,terrainHot;
 void terrain_open(void);
 int  terrain_load(const char * path);   /* 1 loaded , 0 no such file , -1 a broken file */
+int  terrain_load_roads(const char * path); /* the same ; with none , every cell a car may use counts as a road */
 int  terrain_hot_at(double x,double y);
 void terrain_snap_hotspot(double * x,double * y);
 static inline int terrain_allows(uint32_t cell,unsigned layer) { return (layer<4) && ((terrainCells[cell]>>layer) & 1u); }
@@ -408,6 +454,8 @@ int game_run(uint64_t seed,unsigned int workers);
 extern uint32_t gameStartCash;       /* the cash a new player starts with : START_CASH , 0 by default */
 extern uint32_t gameDeathDrop;       /* a knockout drops cash/N where they fell : DEATH_DROP , 4 by default */
 extern uint32_t raceCountdownSecs;   /* announcement to start of a street race : RACE_COUNTDOWN */
+extern uint32_t vanFirstSecs;        /* the server's start to the first armoured van : VAN_FIRST */
+extern uint32_t vanLoadSecs;         /* an armoured van's announcement to its pulling out : VAN_LOAD */
 
 /* What the HTTP side shows ( http.c ) : the tick thread publishes it once a second. */
 #define DENSITY_GRID 100
@@ -419,7 +467,7 @@ struct world_snapshot
   double avgTickMs,worstTickMs,avgFanoutMs;
   uint32_t lateTicks;
   double mbOutPerSec,bytesPerPlayerPerSec;
-  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties,races,racers,shots,knockouts,cratesTaken,guns;
+  uint64_t uses,mythics,legendaries,busts,cars,runs,copBusts,chases,sprays,tips,bounties,races,racers,shots,knockouts,cratesTaken,guns,vans,vansCracked,stashed,jacks;
   uint32_t driving,cops;
   uint32_t boardCount;
   struct { uint32_t id; uint64_t balance; char name[NAME_MAX_BYTES+1]; } board[BOARD_SIZE];

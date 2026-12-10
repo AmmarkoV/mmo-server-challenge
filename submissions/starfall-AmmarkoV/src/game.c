@@ -126,6 +126,7 @@ struct player
 {
   uint64_t balance;                     /* USE's own running total , the take ( never spent ) */
   uint32_t cash;                        /* the money a player spends : what hustles paid , less cars and busts */
+  uint32_t stash;                       /* cash put away in a lockup : no bust and no knockout touches it */
   uint32_t heat;                        /* 0 .. HEAT_BUST */
   uint32_t lastUse;
   uint32_t hustlingUntil;
@@ -139,6 +140,8 @@ struct player
   float runX,runY;
   uint32_t copCalm;                     /* no police dispatched for this player before this tick */
   uint32_t tipReady;                    /* may tip the police off again from this tick */
+  uint32_t jackReady;                   /* may jack a car again from this tick */
+  uint32_t jackSafe;                    /* nobody can jack this player's car before this tick */
   uint32_t tipBy,tipById,tipUntil;      /* who tipped the police off about this player , and till when it pays */
   uint8_t inShop;                       /* inside a body shop last tick */
   uint8_t chase;                        /* the chase after this player , + 1 ( 0 = none ) */
@@ -173,6 +176,8 @@ static uint64_t rng;
 static uint64_t runRng;                     /* where Dale's runs go : its own stream , so USE rolls are not shifted */
 uint32_t gameStartCash = 0;                 /* the cash a new player starts with : START_CASH */
 uint32_t raceCountdownSecs = 60;            /* a street race goes this long after it's announced ( RACE_COUNTDOWN ) */
+uint32_t vanFirstSecs = 100;                /* the first armoured van is announced this long after the start ( VAN_FIRST ) */
+uint32_t vanLoadSecs = 30;                  /* and pulls out this long after it's announced ( VAN_LOAD ) */
 
 static uint8_t  alive[MAX_SLOTS];
 static uint32_t ids[MAX_SLOTS];
@@ -199,6 +204,8 @@ static struct buf bcast;                /* this tick's frames for everyone */
 static struct buf boardFrame;           /* the latest leaderboard , for players who join */
 static struct buf shopsFrame;           /* where the body shops are , for players who join */
 static struct buf raceFrame;            /* the street race taking entries or running , for players who join */
+static struct buf vanFrame;             /* the armoured van while it's out , for players who join */
+static struct buf lockupsFrame;         /* where the lockups are , for players who join */
 
 static uint8_t  layers[MAX_SLOTS+16] __attribute__((aligned(64)));     /* the terrain layer of each slot */
 
@@ -206,7 +213,7 @@ static uint64_t statUses = 0,statMythics = 0,statLegendaries = 0,statBusts = 0,s
 static uint32_t statDriving = 0;
 
 /* ------------------------------------------------------------------ the grid */
-#define GF_DUE  1                       /* this player's 5 Hz turn for the far ring */
+#define GF_FRESH 1                      /* got where they are in the last 4 ticks : joined , or woke in hospital */
 #define GF_CHAT 2                       /* said something this tick */
 #define GF_HORN 4                       /* sounded the horn this tick */
 #define GF_SHOT 8                       /* fired this tick */
@@ -214,6 +221,8 @@ static uint32_t statDriving = 0;
 #define GF_HURT 32                      /* below full health : said to whoever has them come into view */
 
 static uint32_t cellStart[GRID*GRID+1];
+static uint32_t emitK[MAX_SLOTS];      /* grid indices of this tick's GF_CHAT / HORN / SHOT / HEALTH players */
+static uint32_t emitN = 0;
 static uint32_t cellFill[GRID*GRID];
 static uint32_t cellOf[MAX_SLOTS] __attribute__((aligned(64)));
 static uint32_t gSlot[MAX_SLOTS];
@@ -339,6 +348,30 @@ static void put_wallet(uint32_t slot,uint8_t why)
   frame_end(b,a);
 }
 
+static void put_stash(uint32_t slot,uint32_t moved,uint8_t why)
+{
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_STASH);
+  buf_u32(b,players[slot].stash);
+  buf_u32(b,moved);
+  buf_u8(b,why);
+  frame_end(b,a);
+}
+
+/* Dale ( cars and guns ) takes cash , and what it doesn't cover out of your lockup : he knows where it is.
+ * 0 if the two together aren't enough. */
+static int spend(uint32_t slot,uint32_t amount)
+{
+  struct player * p = &players[slot];
+  if ( (uint64_t) p->cash + p->stash < amount ) { return 0; }
+  if (p->cash>=amount) { p->cash -= amount; return 1; }
+  const uint32_t rest = amount-p->cash;
+  p->cash = 0;
+  p->stash -= rest;
+  put_stash(slot,rest,STASH_DALE);
+  return 1;
+}
+
 static void add_player(struct session * s,const struct event * e)
 {
   uint32_t slot;
@@ -399,6 +432,8 @@ static void add_player(struct session * s,const struct event * e)
   put_arms(slot,ARMS_JOIN);
   if (shopsFrame.len) { buf_bytes(b,shopsFrame.p,shopsFrame.len); }
   if (raceFrame.len) { buf_bytes(b,raceFrame.p,raceFrame.len); }
+  if (vanFrame.len) { buf_bytes(b,vanFrame.p,vanFrame.len); }
+  if (lockupsFrame.len) { buf_bytes(b,lockupsFrame.p,lockupsFrame.len); }
   online++;
 }
 
@@ -490,7 +525,7 @@ static void on_use(uint32_t slot,const struct event * e)
   }
 }
 
-/* LAYER : on foot ( 0 ) anywhere that is not solid , in a car ( 1 ) on asphalt , and only once you own one.
+/* LAYER : on foot ( 0 ) or in a car ( 1 ) anywhere that is not solid , the car only once you own one.
  * The map is checked first ( REJECT 16 ) , then the unlock ( REJECT 17 ). */
 static void on_layer(uint32_t slot,const struct event * e)
 {
@@ -507,8 +542,7 @@ static void on_buy(uint32_t slot,const struct event * e)
   struct player * p = &players[slot];
   const unsigned car = e->u8;
   if ( (car<1) || (car>CAR_MODELS) ) { reject(slot,C_BUY,BUY_NO_SUCH_CAR); return; }
-  if (p->cash<carPrice[car]) { reject(slot,C_BUY,BUY_NO_CASH); return; }
-  p->cash -= carPrice[car];
+  if (!spend(slot,carPrice[car])) { reject(slot,C_BUY,BUY_NO_CASH); return; }
   p->car = (uint8_t) car;
   p->unlocked |= (uint8_t) (1u<<LAYER_CAR);
   statCars++;
@@ -556,7 +590,7 @@ static void on_run(uint32_t slot,const struct event * e)
     double d = 1200.0 + 1600.0*sm_f64(&runRng) , a = 6.283185307179586*sm_f64(&runRng);
     double x = xs[slot] + cos(a)*d , y = ys[slot] + sin(a)*d;
     if ( (x<200.0) || (y<200.0) || (x>9800.0) || (y>9800.0) ) { continue; }
-    if (!terrain_allows(cell_of((float) y)*GRID+cell_of((float) x),LAYER_CAR)) { continue; }
+    if (!roadCells[cell_of((float) y)*GRID+cell_of((float) x)]) { continue; }
     tx = (float) x; ty = (float) y;
     break;
   }
@@ -677,7 +711,7 @@ static void chase_field(struct chase * c)
         if ( (mx<0) || (my<0) || (mx>=COP_FW) || (my>=COP_FW) || (gx<0) || (gy<0) || (gx>=GRID) || (gy>=GRID) ) { continue; }
         const uint8_t cell = terrainCells[gy*GRID+gx];
         if (!(cell & 1u)) { continue; }
-        const uint32_t d = cur + ( ((cell>>LAYER_CAR) & 1u) ? 2u : 3u );
+        const uint32_t d = cur + ( roadCells[gy*GRID+gx] ? 2u : 3u );
         const int m = my*COP_FW+mx;
         if (d<c->dist[m]) { c->dist[m] = (uint16_t) d; dialQ[d&3][qn[d&3]++] = (uint16_t) m; pending++; }
       }
@@ -745,7 +779,7 @@ static int cop_spawn(uint32_t ci)
     const double d = 350.0 + 200.0*sm_f64(&copRng) , a = 2.0*M_PI*sm_f64(&copRng);
     const float x = (float) (px+cos(a)*d) , y = (float) (py+sin(a)*d);
     if ( (x<10.0f) || (y<10.0f) || (x>WORLD_SIZE-10.0f) || (y>WORLD_SIZE-10.0f) ) { continue; }
-    if (!terrain_allows(cell_of(y)*GRID+cell_of(x),LAYER_CAR)) { continue; }
+    if (!roadCells[cell_of(y)*GRID+cell_of(x)]) { continue; }
     struct cop * o = &cops[k];
     o->x = x; o->y = y; o->h = (float) (a>M_PI ? a-M_PI : a+M_PI);
     o->chase = ci; o->leaveTick = 0; o->state = COP_CHASING;
@@ -842,10 +876,10 @@ static void cop_drive(struct cop * k,float ax,float ay,float scale)
   k->h += (d>COP_TURN) ? COP_TURN : (d<-COP_TURN) ? -COP_TURN : d;
   if (k->h> (float) M_PI) { k->h -= 2.0f*(float) M_PI; }
   if (k->h< -(float) M_PI) { k->h += 2.0f*(float) M_PI; }
-  const uint8_t here = terrainCells[cell_of(k->y)*GRID+cell_of(k->x)];
+  const uint8_t here = roadCells[cell_of(k->y)*GRID+cell_of(k->x)];
   float bend = fabsf(d)/1.2f;
   if (bend>1.0f) { bend = 1.0f; }
-  float step = ( ((here>>LAYER_CAR) & 1u) ? COP_ROAD_STEP : COP_KERB_STEP ) * scale * (1.0f-0.6f*bend);
+  float step = ( here ? COP_ROAD_STEP : COP_KERB_STEP ) * scale * (1.0f-0.6f*bend);
   const float dist = sqrtf((ax-k->x)*(ax-k->x)+(ay-k->y)*(ay-k->y));
   if (step>dist) { step = dist; }
   float nx = k->x + cosf(k->h)*step , ny = k->y + sinf(k->h)*step;
@@ -971,7 +1005,7 @@ static uint64_t statSprays = 0 , statTips = 0;
 
 static int car_cell(int c,int r)
 {
-  return (c>=0) && (r>=0) && (c<GRID) && (r<GRID) && ((terrainCells[r*GRID+c]>>LAYER_CAR) & 1u);
+  return (c>=0) && (r>=0) && (c<GRID) && (r<GRID) && roadCells[r*GRID+c];
 }
 /* ( c , r ) starts a straight two-cell street , 7 cells long , with no asphalt either side */
 static int shop_fits(int c,int r,int vert)
@@ -1464,7 +1498,7 @@ static struct crate crates[MAX_CRATES];
 struct rocket { float x,y,dx,dy,left; uint32_t slot,id; uint16_t oid; uint8_t on; };
 static struct rocket rockets[MAX_ROCKETS];
 static uint16_t nextOrdId = 1;
-struct bag { float x,y; uint32_t amount,until; uint16_t id; };         /* amount 0 : a free one */
+struct bag { float x,y; uint32_t amount,until,heat; uint16_t id; };    /* amount 0 : a free one ; heat : a dye pack */
 static struct bag bags[MAX_BAGS];
 static uint32_t nBags = 0;
 uint32_t gameDeathDrop = 4;             /* a knockout drops cash/N : DEATH_DROP , 0 = nothing */
@@ -1502,8 +1536,7 @@ static void on_arms(uint32_t slot,const struct event * e)
   const unsigned w = e->u8;
   if ( (w<1) || (w>=WEAPONS) ) { reject(slot,C_ARMS,ARMS_NO_SUCH); return; }
   if (p->owned & (1u<<w)) { reject(slot,C_ARMS,ARMS_OWNED); return; }
-  if (p->cash<weapons[w].price) { reject(slot,C_ARMS,ARMS_NO_CASH); return; }
-  p->cash -= weapons[w].price;
+  if (!spend(slot,weapons[w].price)) { reject(slot,C_ARMS,ARMS_NO_CASH); return; }
   p->owned |= (uint8_t) (1u<<w);
   p->mag[w] = weapons[w].mag;                              /* one magazine , and that's the lot */
   p->weapon = (uint8_t) w;
@@ -1554,7 +1587,7 @@ static void health_changed(struct player * p,uint8_t what,uint32_t by)
   p->healthBy = by;
 }
 
-static void bag_drop(float x,float y,uint32_t amount)
+static void bag_drop(float x,float y,uint32_t amount,uint32_t heat)
 {
   struct bag * b = &bags[0];
   for (uint32_t i=0; i<MAX_BAGS; i++)
@@ -1563,7 +1596,7 @@ static void bag_drop(float x,float y,uint32_t amount)
     if (bags[i].until<b->until) { b = &bags[i]; }
   }
   if (!b->amount) { nBags++; }
-  b->x = x; b->y = y; b->amount = amount; b->until = tick+BAG_TICKS; b->id = nextOrdId++;
+  b->x = x; b->y = y; b->amount = amount; b->heat = heat; b->until = tick+BAG_TICKS; b->id = nextOrdId++;
 }
 
 static void knock_out(uint32_t q,uint32_t by)
@@ -1571,7 +1604,7 @@ static void knock_out(uint32_t q,uint32_t by)
   struct player * p = &players[q];
   const uint32_t lost = gameDeathDrop ? p->cash/gameDeathDrop : 0;
   p->cash -= lost;
-  if (lost) { bag_drop(xs[q],ys[q],lost); }             /* it stays where they fell , for whoever gets there */
+  if (lost) { bag_drop(xs[q],ys[q],lost,0); }             /* it stays where they fell , for whoever gets there */
   p->hp = HP_MAX;
   p->downUntil = tick+DOWN_TICKS;
   p->wakeAt = tick+1;                   /* next tick , so everybody there is told first */
@@ -1663,6 +1696,424 @@ static uint32_t near_players(float x0,float y0,float x1,float y1,uint32_t * out)
   return n;
 }
 
+/* ------------------------------------------------------------------ carjacking
+ * On foot , on the road beside a car going 50 units/s or less , C_JACK pulls its driver out and you drive off in
+ * it. The two of you swap : you get their car , they get yours if you had one ( you left it at the kerb ) , or
+ * nothing. It puts JACK_HEAT on you , well over a star , so whoever you jacked can tip the police off about you
+ * ( and a tip-off on top of a carjacking is three stars ). They can't be jacked again for JACK_SAFE , you can't
+ * jack again for JACK_COOL , and for JACK_GRACE nobody can drag you out of it : time to put your foot down , because
+ * after that they can take it straight back.
+ *
+ * NOTE : this changes the layers of two players , which only the core LAYER message does otherwise. It moves
+ * nobody : both stay where they are , on cells that allow the layer they're given ( the jacker is on asphalt , and
+ * asphalt is walkable ). And only a player who has bought a car ( an extension message ) is ever in one to be
+ * jacked , so the load test's bots never see it. */
+#define JACK_R          24.0f
+#define JACK_SLOW       2.5f            /* units a tick : 50 units/s , over the last JACK_TICKS */
+#define JACK_TICKS      4
+#define JACK_HEAT       150
+#define JACK_SAFE       (10*TICK_HZ)
+#define JACK_COOL       (5*TICK_HZ)
+#define JACK_GRACE      (3*TICK_HZ)
+static uint64_t statJacks = 0;
+
+static void put_jack(uint32_t slot,uint8_t what,uint32_t other,uint8_t carNow,uint8_t carBefore)
+{
+  struct buf * b = &views[slot].ev;
+  uint32_t a = frame_begin(b,S_JACK);
+  buf_u8(b,what);
+  buf_u32(b,ids[other]);
+  buf_u8(b,carNow);
+  buf_u8(b,carBefore);
+  frame_end(b,a);
+}
+
+static void on_jack(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  if ( (layers[slot]!=LAYER_FOOT) || (tick<p->downUntil) || (p->wakeAt) ) { reject(slot,C_JACK,JACK_NOT_FOOT); return; }
+  uint32_t q = 0xFFFFFFFFu;
+  for (uint32_t i=0; i<maxSlot; i++) { if (alive[i] && (ids[i]==e->seq)) { q = i; break; } }
+  if ( (q==0xFFFFFFFFu) || (q==slot) || (layers[q]!=LAYER_CAR) ) { reject(slot,C_JACK,JACK_NOT_NEAR); return; }
+  const float dx = xs[q]-xs[slot] , dy = ys[q]-ys[slot];
+  if (dx*dx+dy*dy>JACK_R*JACK_R) { reject(slot,C_JACK,JACK_NOT_NEAR); return; }
+  struct player * v = &players[q];
+  if ( (tick<p->jackReady) || (tick<v->jackSafe) || (tick<v->safeUntil) || (tick<v->downUntil) )
+     { reject(slot,C_JACK,JACK_NOT_NOW); return; }
+  /* how far they've come over the last JACK_TICKS ( xs is where the last tick left them ) */
+  if ( (tick>JACK_TICKS+1) && ((int32_t) (tick-JACK_TICKS-1-v->born)>0) )
+  {
+    const uint32_t h = (tick-JACK_TICKS-1) % HIST;
+    const float mx = xs[q]-histX[h][q] , my = ys[q]-histY[h][q];
+    const float far = JACK_SLOW*(float) JACK_TICKS;
+    if (mx*mx+my*my>far*far) { reject(slot,C_JACK,JACK_TOO_FAST); return; }
+  }
+  if (!terrain_allows(cell_of(ys[slot])*GRID+cell_of(xs[slot]),LAYER_CAR)) { reject(slot,C_JACK,JACK_NOT_ROAD); return; }
+
+  const uint8_t mine = p->car , theirs = v->car;
+  p->car = theirs;
+  p->unlocked |= (uint8_t) (1u<<LAYER_CAR);
+  v->car = mine;
+  if (!mine) { v->unlocked &= (uint8_t) ~(1u<<LAYER_CAR); }
+  layers[slot] = LAYER_CAR;
+  layers[q]    = LAYER_FOOT;
+  p->jackReady = tick+JACK_COOL;
+  p->jackSafe  = tick+JACK_GRACE;
+  v->jackSafe  = tick+JACK_SAFE;
+  add_heat(p,JACK_HEAT);
+  statJacks++;
+  put_jack(slot,JACK_TOOK,q,theirs,mine);
+  put_jack(q,JACK_LOST,slot,mine,theirs);
+  put_wallet(slot,WALLET_JACK);
+  put_wallet(q,WALLET_JACK);
+  put_feed(&bcast,FEED_JACK,slot,(uint16_t) theirs);
+}
+
+/* ------------------------------------------------------------------ the armoured van
+ * Every few minutes a security van leaves one part of the city for another with the takings , on the streets , at
+ * 72 units/s : a car flat out catches it , and so does anyone on foot. Everyone hears where from and where to , half
+ * a minute before it pulls out ( S_VAN ) , and can see it ( S_VANPOS ) : while it's loading its doors are shut and
+ * nothing gets through the armour , so that's the time to get a crew together. Its armour takes VAN_HP of anything : bullets , punches , rockets
+ * ( double ). Every hit on it draws heat , so a crew working on it soon has the police on them. When the armour gives ,
+ * the van stops dead and its cash goes all over the street in VAN_BAGS bags , for whoever gets there , and every bag
+ * has a dye pack in it : VAN_BAG_HEAT when you pick it up. If it gets where it's going , or runs out of time , nobody
+ * gets anything. Like the police , the van is the game's own : not a player , never in STATE , nothing of it moves
+ * anybody. It drives down a breadth-first field over the asphalt from where it's going , with the police's steering. */
+#define VAN_GAP         (150*TICK_HZ)   /* and the next one this long after the last is over */
+#define VAN_HP          450
+#define VAN_SCALE       0.75f           /* of a police car's speed : 72 units/s on asphalt */
+#define VAN_R           15.0f           /* how close a shot has to pass ( it's a big van ) */
+#define VAN_BAGS        10
+#define VAN_HEAT_HIT    20
+#define VAN_BAG_HEAT    90
+#define VAN_WRECK       (25*TICK_HZ)    /* the wreck stays this long */
+#define VAN_VIEW        450.0f          /* every tick this near , twice a second further off */
+#define VAN_ARRIVE_R    40.0f
+
+static struct cop van;                  /* x , y , h : steered like a police car */
+static uint32_t vanState = 0 , vanNo = 0 , vanHp = 0 , vanLoot = 0 , vanDue = 0 , vanNextAt = 0;
+static uint32_t vanWreckUntil = 0 , vanBorn = 0 , vanBy = 0 , vanByLen = 0 , vanDepart = 0;
+static char vanByName[NAME_MAX_BYTES+1];
+static float vanFromX , vanFromY , vanToX , vanToY;
+static float vanHX[HIST] , vanHY[HIST];
+static uint16_t * vanDist = 0;          /* streets from the van's destination , in cells ( 0xFFFF = not reached ) */
+static uint64_t vanRng , statVans = 0 , statVansCracked = 0;
+static uint8_t vanRec[11];              /* this tick's S_VANPOS body , for every view */
+static int vanShown = 0;
+
+/* breadth-first over the asphalt from ( c , r ) , the whole city */
+static void van_field(int c,int r)
+{
+  memset(vanDist,0xFF,sizeof(uint16_t)*GRID*GRID);
+  uint32_t head = 0 , tail = 0;
+  vanDist[r*GRID+c] = 0;
+  raceQueue[tail++] = (uint32_t) (r*GRID+c);
+  static const int dc[4] = { 1 , -1 , 0 , 0 } , dr[4] = { 0 , 0 , 1 , -1 };
+  while (head<tail)
+  {
+    const uint32_t at = raceQueue[head++];
+    const int ac = (int) (at % GRID) , ar = (int) (at / GRID);
+    for (int k=0; k<4; k++)
+    {
+      const int nc = ac+dc[k] , nr = ar+dr[k];
+      if (!car_cell(nc,nr)) { continue; }
+      const uint32_t n = (uint32_t) (nr*GRID+nc);
+      if (vanDist[n]!=0xFFFF) { continue; }
+      vanDist[n] = (uint16_t) (vanDist[at]+1);
+      raceQueue[tail++] = n;
+    }
+  }
+}
+
+/* from a wide street somewhere to another 2,500 - 4,000 units off that isn't much more winding to drive than far :
+ * the cells along the streets , or 0 */
+static uint32_t van_route(void)
+{
+  if ( (vanDist==0) || (raceQueue==0) ) { return 0; }
+  for (int attempt=0; attempt<4; attempt++)                  /* a few a tick : a field is a flood of the whole city */
+  {
+    int c0,r0,c1,r1;
+    if (!race_snap(800.0+8400.0*sm_f64(&vanRng),800.0+8400.0*sm_f64(&vanRng),&c0,&r0)) { continue; }
+    const double x0 = ((double) c0+0.5)*CELL , y0 = ((double) r0+0.5)*CELL;
+    const double d = 2500.0+1500.0*sm_f64(&vanRng) , a = 6.283185307179586*sm_f64(&vanRng);
+    const double x = x0+cos(a)*d , y = y0+sin(a)*d;
+    if ( (x<300.0) || (y<300.0) || (x>9700.0) || (y>9700.0) ) { continue; }
+    if (!race_snap(x,y,&c1,&r1)) { continue; }
+    van_field(c1,r1);
+    const uint32_t cells = vanDist[r0*GRID+c0];
+    const double x1 = ((double) c1+0.5)*CELL , y1 = ((double) r1+0.5)*CELL;
+    if ( (cells==0xFFFF) || ((double) cells*CELL>2.2*hypot(x1-x0,y1-y0)) ) { continue; }
+    vanFromX = (float) x0; vanFromY = (float) y0; vanToX = (float) x1; vanToY = (float) y1;
+    return cells;
+  }
+  return 0;
+}
+
+/* three cells down the field from where the van is ( back to the asphalt first if it ran wide onto a kerb ) */
+static void van_aim(float * ax,float * ay)
+{
+  int cx = (int) cell_of(van.x) , cy = (int) cell_of(van.y);
+  *ax = vanToX; *ay = vanToY;
+  uint16_t here = vanDist[cy*GRID+cx];
+  if (here==0xFFFF)
+  {
+    int bx = cx , by = cy;
+    for (int dy=-2; dy<=2; dy++) { for (int dx=-2; dx<=2; dx++)
+    {
+      const int nx = cx+dx , ny = cy+dy;
+      if ( (nx<0) || (ny<0) || (nx>=GRID) || (ny>=GRID) ) { continue; }
+      if (vanDist[ny*GRID+nx]<here) { here = vanDist[ny*GRID+nx]; bx = nx; by = ny; }
+    } }
+    if (here==0xFFFF) { return; }
+    cx = bx; cy = by;
+  }
+  if (here<=3) { return; }
+  for (int s=0; s<3; s++)
+  {
+    int bx = cx , by = cy;
+    uint16_t best = here;
+    if ( (cx+1<GRID) && (vanDist[cy*GRID+cx+1]<best) )   { best = vanDist[cy*GRID+cx+1];   bx = cx+1; by = cy; }
+    if ( (cx>0)      && (vanDist[cy*GRID+cx-1]<best) )   { best = vanDist[cy*GRID+cx-1];   bx = cx-1; by = cy; }
+    if ( (cy+1<GRID) && (vanDist[(cy+1)*GRID+cx]<best) ) { best = vanDist[(cy+1)*GRID+cx]; bx = cx; by = cy+1; }
+    if ( (cy>0)      && (vanDist[(cy-1)*GRID+cx]<best) ) { best = vanDist[(cy-1)*GRID+cx]; bx = cx; by = cy-1; }
+    if (best==here) { break; }
+    cx = bx; cy = by; here = best;
+  }
+  *ax = ((float) cx + 0.5f) * CELL;
+  *ay = ((float) cy + 0.5f) * CELL;
+}
+
+/* S_VAN into vanFrame ( kept for players who join while it's out ) and out to everyone */
+static void van_broadcast(void)
+{
+  vanFrame.len = 0;
+  struct buf * b = &vanFrame;
+  uint32_t a = frame_begin(b,S_VAN);
+  buf_u8(b,(uint8_t) vanState);
+  buf_u32(b,vanNo);
+  buf_f32(b,vanFromX); buf_f32(b,vanFromY); buf_f32(b,vanToX); buf_f32(b,vanToY);
+  buf_u16(b,VAN_HP);
+  buf_u32(b,vanLoot);
+  buf_u32(b,vanDue);
+  buf_u32(b,vanDepart);
+  buf_u32(b,(vanState==VAN_CRACKED) ? vanBy : 0);
+  buf_str(b,vanByName,(vanState==VAN_CRACKED) ? vanByLen : 0);
+  frame_end(b,a);
+  buf_bytes(&bcast,vanFrame.p,vanFrame.len);
+  if ( (vanState==VAN_SAFE) || (vanState==VAN_GONE) ) { vanFrame.len = 0; }   /* nothing for players who join now */
+}
+
+static void van_announce(void)
+{
+  const uint32_t cells = van_route();
+  if (cells==0) { vanNextAt = tick+TICK_HZ; return; }        /* no route this time : try again in a second */
+  van.x = vanFromX; van.y = vanFromY;
+  float ax , ay;
+  van_aim(&ax,&ay);
+  van.h = atan2f(ay-van.y,ax-van.x);
+  for (int i=0; i<HIST; i++) { vanHX[i] = van.x; vanHY[i] = van.y; }
+  vanNo++;
+  vanHp = VAN_HP;
+  vanLoot = 2400u + (uint32_t) (sm_next(&vanRng) % 13u) * 100u;
+  vanBorn = tick;
+  vanDepart = tick + vanLoadSecs*TICK_HZ;
+  vanDue = vanDepart + (uint32_t) ((double) cells*CELL / (COP_ROAD_STEP*VAN_SCALE) * 1.6) + 20*TICK_HZ;
+  vanState = VAN_OUT;
+  vanByLen = 0;
+  statVans++;
+  van_broadcast();
+}
+
+/* the armour gives : the van stops , and the cash goes everywhere */
+static void van_crack(uint32_t slot)
+{
+  vanState = VAN_CRACKED;
+  vanHp = 0;
+  vanWreckUntil = tick+VAN_WRECK;
+  vanBy = ids[slot];
+  vanByLen = players[slot].nameLen;
+  memcpy(vanByName,players[slot].name,vanByLen);
+  statVansCracked++;
+  uint32_t left = vanLoot;
+  for (uint32_t i=0; i<VAN_BAGS; i++)
+  {
+    const uint32_t amount = (i==VAN_BAGS-1) ? left : vanLoot/VAN_BAGS;
+    left -= amount;
+    float x = van.x , y = van.y;
+    for (int t=0; t<24; t++)
+    {
+      const double d = 10.0+30.0*sm_f64(&vanRng) , a = 6.283185307179586*sm_f64(&vanRng);
+      const float bx = van.x+(float) (cos(a)*d) , by = van.y+(float) (sin(a)*d);
+      if ( (bx>0.0f) && (by>0.0f) && (bx<WORLD_SIZE) && (by<WORLD_SIZE) && walkable(bx,by) ) { x = bx; y = by; break; }
+    }
+    bag_drop(x,y,amount,VAN_BAG_HEAT);
+  }
+  put_feed(&bcast,FEED_VAN_CRACKED,slot,(uint16_t) (vanLoot/10u));
+  van_broadcast();
+}
+
+/* a hit on the van , by whoever's in slot */
+static void van_damage(uint32_t slot,uint32_t damage)
+{
+  if ( (vanState!=VAN_OUT) || (damage==0) || ((int32_t) (tick-vanDepart)<0) ) { return; }   /* loading : shut tight */
+  add_heat(&players[slot],VAN_HEAT_HIT);
+  if (damage>=vanHp) { van_crack(slot); return; }
+  vanHp -= damage;
+}
+
+/* where the van was on the tick a shooter was looking at */
+static void van_seen(uint32_t seen,float * x,float * y)
+{
+  *x = van.x; *y = van.y;
+  if ( (tick>=HIST) && ((int32_t) (seen-vanBorn)>0) && ((int32_t) (tick-seen)<HIST) ) { *x = vanHX[seen % HIST]; *y = vanHY[seen % HIST]; }
+}
+
+/* does a shot from ( x , y ) along ( dx , dy ) hit the van before `reach` ? how far along , then */
+static int van_ray(float x,float y,float dx,float dy,float reach,uint32_t seen,float * along)
+{
+  if (vanState!=VAN_OUT) { return 0; }
+  float tx , ty;
+  van_seen(seen,&tx,&ty);
+  const float ex = tx-x , ey = ty-y;
+  float a = ex*dx+ey*dy;
+  if (fabsf(ex*dy-ey*dx)>VAN_R) { return 0; }
+  a -= VAN_R*0.5f;                                          /* its near side , not its middle */
+  if (a<0.0f) { a = 0.0f; }
+  if ( (ex*dx+ey*dy<0.0f) || (a>reach) ) { return 0; }
+  *along = a;
+  return 1;
+}
+
+static void van_tick(void)
+{
+  if (vanState==0)
+  {
+    if ((int32_t) (tick-vanNextAt)>=0) { van_announce(); }
+    vanShown = 0;
+    return;
+  }
+  if (vanState==VAN_OUT)
+  {
+    const float dx = vanToX-van.x , dy = vanToY-van.y;
+    if ( (dx*dx+dy*dy<=VAN_ARRIVE_R*VAN_ARRIVE_R) || ((int32_t) (tick-vanDue)>=0) )
+    {
+      vanState = VAN_SAFE;
+      van_broadcast();
+      put_feed(&bcast,FEED_VAN_SAFE,0xFFFFFFFFu,0);
+      vanState = 0;
+      vanShown = 0;
+      vanNextAt = tick+VAN_GAP;
+      return;
+    }
+    if ((int32_t) (tick-vanDepart)>=0)
+    {
+      float ax , ay;
+      van_aim(&ax,&ay);
+      cop_drive(&van,ax,ay,VAN_SCALE);
+    }
+  }
+  else if ( (vanState==VAN_CRACKED) && ((int32_t) (tick-vanWreckUntil)>=0) )
+  {
+    vanState = VAN_GONE;
+    van_broadcast();
+    vanState = 0;
+    vanShown = 0;
+    vanNextAt = tick+VAN_GAP;
+    return;
+  }
+  vanHX[tick % HIST] = van.x;
+  vanHY[tick % HIST] = van.y;
+  memcpy(vanRec,&van.x,4);
+  memcpy(vanRec+4,&van.y,4);
+  float h = van.h; if (h<0.0f) { h += 2.0f*(float) M_PI; }
+  vanRec[8] = (uint8_t) ((int) (h*(256.0f/(2.0f*(float) M_PI))) & 0xFF);
+  wr_u16(vanRec+9,(uint16_t) vanHp);
+  vanShown = 1;
+}
+
+/* ------------------------------------------------------------------ lockups
+ * Six lock-up garages round the city , found on the terrain map at start ( the nearest bit of pavement to each of six
+ * points with a building behind it and the street in front ) and sent to every player on join. At one , on foot or
+ * in a car , C_STASH 1 puts all your cash in it and C_STASH 0 takes it all out. What's in a lockup is safe : busts ,
+ * the police and knockouts only ever take cash. But not with a star on you : you'd lead them straight to it. Dale
+ * ( cars and guns ) takes what your cash doesn't cover out of the lockup himself. */
+#define MAX_LOCKUPS     6
+#define LOCKUP_R        35.0f
+static float lockX[MAX_LOCKUPS],lockY[MAX_LOCKUPS];
+static uint32_t nLockups = 0;
+static uint64_t statStashed = 0;
+
+static void lockups_init(void)
+{
+  static const float anchor[MAX_LOCKUPS][2] = { {2500,2500},{7500,2500},{5000,3600},{5000,6400},{2500,7500},{7500,7500} };
+  static const int nb[4][2] = { {1,0} , {-1,0} , {0,1} , {0,-1} };
+  for (int a=0; a<MAX_LOCKUPS; a++)
+  {
+    const int ac = (int) (anchor[a][0]/CELL) , ar = (int) (anchor[a][1]/CELL);
+    int found = 0;
+    for (int rr=0; (rr<60) && (!found); rr++)
+    {
+      for (int dr=-rr; (dr<=rr) && (!found); dr++)
+      {
+        for (int dc=-rr; (dc<=rr) && (!found); dc++)
+        {
+          if ( (abs(dc)!=rr) && (abs(dr)!=rr) ) { continue; }
+          const int c = ac+dc , r = ar+dr;
+          if ( (c<1) || (r<1) || (c>=GRID-1) || (r>=GRID-1) ) { continue; }
+          const uint8_t cell = terrainCells[r*GRID+c];
+          if ( (!(cell & 1u)) || car_cell(c,r) ) { continue; }          /* pavement : you can stand there , no car can */
+          for (int k=0; (k<4) && (!found); k++)
+          {
+            const int fc = c+nb[k][0] , fr = r+nb[k][1] , bc = c-nb[k][0] , br = r-nb[k][1];
+            if ( car_cell(fc,fr) && (terrainCells[br*GRID+bc]==0) )      /* the street in front , a building behind */
+            {
+              lockX[nLockups] = ((float) c+0.5f)*CELL;
+              lockY[nLockups] = ((float) r+0.5f)*CELL;
+              nLockups++;
+              found = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  uint32_t at = frame_begin(&lockupsFrame,S_LOCKUPS);
+  buf_u8(&lockupsFrame,(uint8_t) nLockups);
+  for (uint32_t i=0; i<nLockups; i++) { buf_f32(&lockupsFrame,lockX[i]); buf_f32(&lockupsFrame,lockY[i]); }
+  frame_end(&lockupsFrame,at);
+  fprintf(stderr,"starfall: %u lockups\n",nLockups);
+}
+
+static void on_stash(uint32_t slot,const struct event * e)
+{
+  struct player * p = &players[slot];
+  int here = 0;
+  for (uint32_t i=0; i<nLockups; i++)
+  {
+    const float dx = xs[slot]-lockX[i] , dy = ys[slot]-lockY[i];
+    if (dx*dx+dy*dy<=LOCKUP_R*LOCKUP_R) { here = 1; break; }
+  }
+  if (!here) { reject(slot,C_STASH,STASH_NOT_HERE); return; }
+  if (e->u8)
+  {
+    if (p->heat>=HEAT_STAR) { reject(slot,C_STASH,STASH_HOT); return; }
+    if (p->cash==0) { reject(slot,C_STASH,STASH_NOTHING); return; }
+    const uint32_t moved = (p->stash>0xFFFFFFFFu-p->cash) ? 0xFFFFFFFFu-p->stash : p->cash;
+    p->stash += moved;
+    p->cash -= moved;
+    statStashed++;
+    put_stash(slot,moved,STASH_IN);
+  } else
+  {
+    if (p->stash==0) { reject(slot,C_STASH,STASH_NOTHING); return; }
+    const uint32_t moved = p->stash;
+    p->stash = 0;
+    give_cash(slot,moved);
+    put_stash(slot,moved,STASH_OUT);
+  }
+  put_wallet(slot,WALLET_STASH);
+}
+
 static void rocket_blast(struct rocket * r)
 {
   r->on = 0;
@@ -1678,6 +2129,13 @@ static void rocket_blast(struct rocket * r)
     uint32_t damage = (uint32_t) ((float) weapons[6].damage * (1.0f - 0.7f*d/ROCKET_BLAST));
     if (q==r->slot) { damage /= 2; }
     hurt(q,r->slot,damage);
+  }
+  if (vanState==VAN_OUT)
+  {
+    const float dx = van.x-r->x , dy = van.y-r->y;
+    float d = sqrtf(dx*dx+dy*dy)-VAN_R*0.5f;
+    if (d<0.0f) { d = 0.0f; }
+    if (d<=ROCKET_BLAST) { van_damage(r->slot,(uint32_t) (2.0f*(float) weapons[6].damage*(1.0f-0.7f*d/ROCKET_BLAST))); }
   }
   struct player * p = &players[r->slot];                    /* seen as a shot of no length : the bang */
   p->shotTick = tick+1;
@@ -1749,8 +2207,11 @@ static void on_shoot(uint32_t slot,const struct event * e)
       reach = along;
       hit = q;
     }
+    float va;
+    if (van_ray(x,y,dx,dy,reach,seen,&va)) { reach = va; hit = 0xFFFFFFFEu; }     /* the van's nearer */
     endX = x+dx*reach; endY = y+dy*reach;
-    if (hit!=0xFFFFFFFFu) { hurt(hit,slot,g->damage); landed = 1; }
+    if (hit==0xFFFFFFFEu) { van_damage(slot,g->damage); }
+    else if (hit!=0xFFFFFFFFu) { hurt(hit,slot,g->damage); landed = 1; }
   }
   if (landed) { add_heat(p,HEAT_HIT); }
   p->shotTick = tick+1;
@@ -1805,6 +2266,7 @@ static void bag_check(uint32_t slot)
     const float dx = xs[slot]-b->x , dy = ys[slot]-b->y;
     if (dx*dx+dy*dy>CRATE_R*CRATE_R) { continue; }
     give_cash(slot,b->amount);
+    if (b->heat) { add_heat(&players[slot],b->heat); }             /* the van's bags have a dye pack in them */
     b->amount = 0;
     nBags--;
     put_wallet(slot,WALLET_PICKUP);
@@ -1863,6 +2325,7 @@ static void ordnance_tick(void)
     {
       r->x += r->dx*2.75f; r->y += r->dy*2.75f; r->left -= 2.75f;
       int bang = (r->left<=0.0f) || (r->x<0.0f) || (r->y<0.0f) || (r->x>WORLD_SIZE) || (r->y>WORLD_SIZE) || (!walkable(r->x,r->y));
+      if ( (!bang) && (vanState==VAN_OUT) && ((van.x-r->x)*(van.x-r->x)+(van.y-r->y)*(van.y-r->y)<=VAN_R*VAN_R) ) { bang = 1; }
       for (uint32_t k=0; (k<n) && (!bang); k++)
       {
         const uint32_t q = near[k];
@@ -1885,7 +2348,7 @@ static void ordnance_tick(void)
     struct bag * b = &bags[i];
     if (!b->amount) { continue; }
     if (tick>=b->until) { b->amount = 0; nBags--; continue; }
-    if (tick%10==0) { ord_push(ORD_CASH,b->id,b->x,b->y); }
+    if (tick%10==0) { ord_push(b->heat ? ORD_HOTCASH : ORD_CASH,b->id,b->x,b->y); }
   }
 }
 
@@ -1949,6 +2412,8 @@ static void drain(void)
           case EV_WEAPON : on_weapon((uint32_t) s->slot,e); break;
           case EV_RELOAD : on_reload((uint32_t) s->slot);   break;
           case EV_ARMS   : on_arms((uint32_t) s->slot,e);   break;
+          case EV_STASH  : on_stash((uint32_t) s->slot,e);  break;
+          case EV_JACK   : on_jack((uint32_t) s->slot,e);   break;
         }
         break;
     }
@@ -2020,6 +2485,7 @@ static void simulate(void)
   }
   statDriving = driving;
   race_tick();
+  van_tick();
   ordnance_tick();
 
   if (tick % 100==0) { update_board(); }
@@ -2046,6 +2512,7 @@ static void build_grid(void)
   for (uint32_t s=0; s<maxSlot; s++) { if (alive[s]) { cellStart[cellOf[s]+1]++; } }
   for (uint32_t c=0; c<GRID*GRID; c++) { cellStart[c+1] += cellStart[c]; }
   memcpy(cellFill,cellStart,sizeof(cellFill));
+  emitN = 0;
   for (uint32_t s=0; s<maxSlot; s++)
   {
     if (!alive[s]) { continue; }
@@ -2055,13 +2522,14 @@ static void build_grid(void)
     gX[k]    = xs[s];
     gY[k]    = ys[s];
     uint8_t f = 0;
-    if (((tick+ids[s]) % FAR_EVERY)==0) { f |= GF_DUE; }
+    if ((uint32_t) (tick-players[s].born)<FAR_EVERY) { f |= GF_FRESH; }
     if (players[s].chatIdx>=0) { f |= GF_CHAT; }
     if (players[s].hornTick==tick+1) { f |= GF_HORN; }
     if (players[s].shotTick==tick+1) { f |= GF_SHOT; }
     if (players[s].healthTick==tick+1) { f |= GF_HEALTH; }
     if (players[s].hp<HP_MAX) { f |= GF_HURT; }
     gFl[k] = f;
+    if (f & (GF_CHAT|GF_HORN|GF_SHOT|GF_HEALTH)) { emitK[emitN++] = k; }
     uint8_t * r = gRec[k];
     wr_u32(r,ids[s]);
     memcpy(r+4,&xs[s],4);
@@ -2077,6 +2545,7 @@ struct wctx
   uint32_t gen;
   uint32_t * sends;                     /* grid indices of the records to send */
   uint32_t * enters;                    /* slots that came into view */
+  uint32_t * leaves;                    /* ids that left it */
   uint32_t * chatFrom;                  /* slots whose chat line this viewer hears */
   uint32_t * hornFrom;                  /* ids of the horns this viewer hears */
   uint32_t * shotFrom;                  /* slots whose shot this viewer sees */
@@ -2088,55 +2557,168 @@ struct wctx
   uint64_t scanNs,packNs;               /* profile : building views , packing them ( sends are in tx ) */
 };
 
-static void build_view(uint32_t v,struct wctx * w)
+/* Stamp everyone in the view list with a fresh generation , so "is q in view ?" is one load. Returns the stamp
+ * base ( generation << 32 ) ; an entry in view reads back as base | id. */
+static uint64_t stamp_view(const struct view * view,struct wctx * w)
 {
-  const int64_t tStart = now_ns();
-  struct view * view = &views[v];
   w->gen += 2;
   if (w->gen<2) { memset(w->stamp,0,sizeof(uint64_t)*MAX_SLOTS); w->gen = 2; }
-  const uint64_t was  = (uint64_t) w->gen << 32;
-  const uint64_t kept = (uint64_t) (w->gen+1) << 32;
+  const uint64_t was = (uint64_t) w->gen << 32;
   for (uint32_t i=0; i<view->visCount; i++)
   {
     uint64_t e = view->vis[i];
     w->stamp[e>>32] = was | (uint32_t) e;
   }
-  uint32_t nSends = 0 , nEnters = 0 , nChat = 0 , nHorn = 0 , nShot = 0 , nHealth = 0;
-  view->visNewCount = 0;
+  return was;
+}
 
-  const float vx = xs[v] , vy = ys[v];
-  const float R = AOI_KEEP;
-  const uint32_t y0 = cell_of(vy-R) , y1 = cell_of(vy+R);
-  for (uint32_t gy=y0; gy<=y1; gy++)
+static void vis_append(struct view * v,uint64_t e)
+{
+  if (v->visCount==v->visCap)
   {
-    /* the nearest vertical distance from the viewer to this row of cells , and so how wide it is scanned */
-    float top = (float) gy * CELL , bot = (float) (gy+1) * CELL;
-    float dyRow = (vy<top) ? top-vy : (vy>bot) ? vy-bot : 0.0f;
-    if (dyRow>R) { continue; }
-    float half = sqrtf(R*R - dyRow*dyRow) + 0.01f;
-    uint32_t x0 = cell_of(vx-half) , x1 = cell_of(vx+half);
-    uint32_t row = gy*GRID;
-    uint32_t a = cellStart[row+x0] , b = cellStart[row+x1+1];
-    /* the distance test for the whole row segment in SIMD , then only the survivors one by one */
-    uint32_t m = simd_within(gX,gY,a,b,vx,vy,AOI_KEEP*AOI_KEEP,w->candK,w->candD2);
-    for (uint32_t i=0; i<m; i++)
+    v->visCap = (v->visCap==0) ? 64 : v->visCap*2;
+    v->vis = (uint64_t *) realloc(v->vis,sizeof(uint64_t)*v->visCap);
+    if (v->vis==0) { fprintf(stderr,"starfall: out of memory for a view\n"); abort(); }
+  }
+  v->vis[v->visCount++] = e;
+}
+
+/* STARFALL_CHECKVIS=1 : on the near-ring ticks , also check the rule that lets them skip the view list ( below )
+ * and count every player it would have missed. For testing ; it costs a stamp of the whole view per viewer. */
+static int checkVis = -1;
+static _Atomic uint64_t visMisses = 0;
+
+/* One viewer's tick. Every 4th tick for this viewer ( by its id , so a quarter of the players each tick ) , and
+ * on each of its first 4 ticks where it is ( joined , or woke in hospital ) , it is a full survey : everyone within
+ * 155 , who came into view ( 150 to enter ) and who left , and a record for everyone in view. That is the far
+ * ring's position every 4th tick , and entering and leaving within 4 ticks , as the core asks.
+ * On the other three ticks only the near ring ( 50 units ) is scanned , for its every-tick records , and the view
+ * list stands. Nobody can be within 50 now and not in view , unless they arrived where they are in the last 4
+ * ticks : the last survey was at most 3 ticks ago , we both move at most 5 units a tick , so they were within
+ * 50 + 30 = 80 then , and the survey let them in. So only those players ( GF_FRESH ) are looked up in the view
+ * list , and let in now if they are not. Chat , horns , shots and health from anyone in view still reach this
+ * viewer every tick : the few players doing those this tick ( the grid's emitter list ) are checked one by one. */
+static void build_view(uint32_t v,struct wctx * w)
+{
+  const int64_t tStart = now_ns();
+  struct view * view = &views[v];
+  uint32_t nSends = 0 , nEnters = 0 , nChat = 0 , nHorn = 0 , nShot = 0 , nHealth = 0 , nLeave = 0;
+  const float vx = xs[v] , vy = ys[v];
+  const int full = ( ((tick+ids[v]) % FAR_EVERY)==0 ) || ( (uint32_t) (tick-players[v].born) < FAR_EVERY );
+
+  if (full)
+  {
+    const uint64_t was  = stamp_view(view,w);
+    const uint64_t kept = (uint64_t) (w->gen+1) << 32;
+    view->visNewCount = 0;
+    const float R = AOI_KEEP;
+    const uint32_t y0 = cell_of(vy-R) , y1 = cell_of(vy+R);
+    for (uint32_t gy=y0; gy<=y1; gy++)
     {
-      uint32_t k = w->candK[i];
-      float d2 = w->candD2[i];
+      /* the nearest vertical distance from the viewer to this row of cells , and so how wide it is scanned */
+      float top = (float) gy * CELL , bot = (float) (gy+1) * CELL;
+      float dyRow = (vy<top) ? top-vy : (vy>bot) ? vy-bot : 0.0f;
+      if (dyRow>R) { continue; }
+      float half = sqrtf(R*R - dyRow*dyRow) + 0.01f;
+      uint32_t x0 = cell_of(vx-half) , x1 = cell_of(vx+half);
+      uint32_t row = gy*GRID;
+      uint32_t a = cellStart[row+x0] , b = cellStart[row+x1+1];
+      /* the distance test for the whole row segment in SIMD , then only the survivors one by one */
+      uint32_t m = simd_within(gX,gY,a,b,vx,vy,AOI_KEEP*AOI_KEEP,w->candK,w->candD2);
+      for (uint32_t i=0; i<m; i++)
+      {
+        uint32_t k = w->candK[i];
+        float d2 = w->candD2[i];
+        uint32_t q = gSlot[k];
+        if (q==v) { continue; }
+        uint32_t id = gId[k];
+        int seen = (w->stamp[q]==(was|id));
+        if ( (!seen) && (d2>AOI*AOI) ) { continue; }           /* 150 to enter , 155 to stay */
+        w->stamp[q] = kept|id;
+        vis_push(view,((uint64_t) q<<32)|id);
+        uint8_t f = gFl[k];
+        if (!seen) { w->enters[nEnters++] = q; }
+        w->sends[nSends++] = k;
+        if ( (f & GF_CHAT) && (d2<=AOI*AOI) ) { w->chatFrom[nChat++] = q; }
+        if ( (f & GF_HORN) && (d2<=AOI*AOI) ) { w->hornFrom[nHorn++] = ids[q]; }
+        if ( (f & GF_SHOT) && (d2<=AOI*AOI) ) { w->shotFrom[nShot++] = q; }
+        if ( (f & GF_HEALTH) || ((!seen) && (f & GF_HURT)) ) { w->healthOf[nHealth++] = q; }
+      }
+    }
+    /* LEAVE : whoever was in view and is not now */
+    for (uint32_t i=0; i<view->visCount; i++)
+    {
+      uint64_t e = view->vis[i];
+      if (w->stamp[e>>32]!=(kept|(uint32_t) e)) { w->leaves[nLeave++] = (uint32_t) e; }
+    }
+    /* this survey's view replaces the last one */
+    uint64_t * t = view->vis; view->vis = view->visNew; view->visNew = t;
+    uint32_t c = view->visCap; view->visCap = view->visNewCap; view->visNewCap = c;
+    view->visCount = view->visNewCount;
+  }
+  else
+  {
+    uint64_t was = 0;
+    int stamped = 0;
+    if (checkVis) { was = stamp_view(view,w); stamped = 1; }
+    const float R = NEAR;
+    const uint32_t y0 = cell_of(vy-R) , y1 = cell_of(vy+R);
+    for (uint32_t gy=y0; gy<=y1; gy++)
+    {
+      float top = (float) gy * CELL , bot = (float) (gy+1) * CELL;
+      float dyRow = (vy<top) ? top-vy : (vy>bot) ? vy-bot : 0.0f;
+      if (dyRow>R) { continue; }
+      float half = sqrtf(R*R - dyRow*dyRow) + 0.01f;
+      uint32_t x0 = cell_of(vx-half) , x1 = cell_of(vx+half);
+      uint32_t row = gy*GRID;
+      uint32_t a = cellStart[row+x0] , b = cellStart[row+x1+1];
+      uint32_t m = simd_within(gX,gY,a,b,vx,vy,NEAR*NEAR,w->candK,w->candD2);
+      for (uint32_t i=0; i<m; i++)
+      {
+        uint32_t k = w->candK[i];
+        uint32_t q = gSlot[k];
+        if (q==v) { continue; }
+        uint8_t f = gFl[k];
+        if ( (f & GF_FRESH) || checkVis )
+        {
+          uint32_t id = gId[k];
+          if (!stamped) { was = stamp_view(view,w); stamped = 1; }
+          if (w->stamp[q]!=(was|id))
+          {
+            if (!(f & GF_FRESH)) { atomic_fetch_add_explicit(&visMisses,1,memory_order_relaxed); }
+            /* not in view : let them in now. If their slot is in the list under someone who has gone , that
+             * one leaves first. */
+            if ((w->stamp[q]>>32)==w->gen)
+            {
+              for (uint32_t j=0; j<view->visCount; j++)
+              {
+                if ((view->vis[j]>>32)==q) { w->leaves[nLeave++] = (uint32_t) view->vis[j]; view->vis[j] = view->vis[--view->visCount]; break; }
+              }
+            }
+            vis_append(view,((uint64_t) q<<32)|id);
+            w->stamp[q] = was|id;
+            w->enters[nEnters++] = q;
+            if ( (f & GF_HURT) && !(f & GF_HEALTH) ) { w->healthOf[nHealth++] = q; }
+          }
+        }
+        w->sends[nSends++] = k;
+      }
+    }
+    /* chat , horns , shots and health from anyone in view */
+    for (uint32_t i=0; i<emitN; i++)
+    {
+      uint32_t k = emitK[i];
       uint32_t q = gSlot[k];
       if (q==v) { continue; }
-      uint32_t id = gId[k];
-      int seen = (w->stamp[q]==(was|id));
-      if ( (!seen) && (d2>AOI*AOI) ) { continue; }           /* 150 to enter , 155 to stay */
-      w->stamp[q] = kept|id;
-      vis_push(view,((uint64_t) q<<32)|id);
+      const float dx = gX[k]-vx , dy = gY[k]-vy , d2 = dx*dx+dy*dy;
+      if (d2>AOI_KEEP*AOI_KEEP) { continue; }
+      if (!stamped) { was = stamp_view(view,w); stamped = 1; }
+      if (w->stamp[q]!=(was|gId[k])) { continue; }
       uint8_t f = gFl[k];
-      if (!seen) { w->enters[nEnters++] = q; w->sends[nSends++] = k; }
-      else if ( (d2<=NEAR*NEAR) || (f & GF_DUE) ) { w->sends[nSends++] = k; }
       if ( (f & GF_CHAT) && (d2<=AOI*AOI) ) { w->chatFrom[nChat++] = q; }
       if ( (f & GF_HORN) && (d2<=AOI*AOI) ) { w->hornFrom[nHorn++] = ids[q]; }
       if ( (f & GF_SHOT) && (d2<=AOI*AOI) ) { w->shotFrom[nShot++] = q; }
-      if ( (f & GF_HEALTH) || ((!seen) && (f & GF_HURT)) ) { w->healthOf[nHealth++] = q; }
+      if (f & GF_HEALTH) { w->healthOf[nHealth++] = q; }
     }
   }
   if (players[v].chatIdx>=0) { w->chatFrom[nChat++] = v; }
@@ -2147,6 +2729,19 @@ static void build_view(uint32_t v,struct wctx * w)
   struct buf * ev = &view->ev;
   if (bcast.len) { buf_bytes(ev,bcast.p,bcast.len); }
 
+  /* LEAVE before INFO , so a slot that changed hands is gone before its new player arrives */
+  for (uint32_t i=0; i<nLeave; )
+  {
+    uint32_t n = nLeave-i;
+    if (n>LEAVE_MAX_IDS) { n = LEAVE_MAX_IDS; }
+    uint32_t at = frame_begin(ev,S_LEAVE);
+    buf_u32(ev,tick);
+    buf_u16(ev,(uint16_t) n);
+    for (uint32_t j=0; j<n; j++) { buf_u32(ev,w->leaves[i+j]); }
+    frame_end(ev,at);
+    i += n;
+  }
+
   /* INFO before a player's first record ( reliable , so it is released before this tick's STATE ) */
   for (uint32_t i=0; i<nEnters; i++)
   {
@@ -2156,28 +2751,6 @@ static void build_view(uint32_t v,struct wctx * w)
     buf_str(ev,players[q].name,players[q].nameLen);
     frame_end(ev,a);
   }
-
-  /* LEAVE : whoever was in view last tick and is not now */
-  uint32_t leaveAt = 0 , nLeave = 0;
-  int open = 0;
-  for (uint32_t i=0; i<view->visCount; i++)
-  {
-    uint64_t e = view->vis[i];
-    uint32_t id = (uint32_t) e;
-    if (w->stamp[e>>32]==(kept|id)) { continue; }
-    if ( (!open) || (nLeave==LEAVE_MAX_IDS) )
-    {
-      if (open) { wr_u16(ev->p+leaveAt+7,(uint16_t) nLeave); frame_end(ev,leaveAt); }
-      leaveAt = frame_begin(ev,S_LEAVE);
-      buf_u32(ev,tick);
-      buf_u16(ev,0);
-      nLeave = 0;
-      open = 1;
-    }
-    buf_u32(ev,id);
-    nLeave++;
-  }
-  if (open) { wr_u16(ev->p+leaveAt+7,(uint16_t) nLeave); frame_end(ev,leaveAt); }
 
   for (uint32_t i=0; i<nChat; i++)
   {
@@ -2239,6 +2812,17 @@ static void build_view(uint32_t v,struct wctx * w)
     }
     if (n) { un->p[at+3] = (uint8_t) n; frame_end(un,at); }
   }
+  /* the armoured van : every tick near it , twice a second anywhere ( for the minimap ) */
+  if (vanShown)
+  {
+    const float dx = van.x-vx , dy = van.y-vy;
+    if ( (dx*dx+dy*dy<=VAN_VIEW*VAN_VIEW) || (tick%10==0) )
+    {
+      uint32_t at = frame_begin(un,S_VANPOS);
+      buf_bytes(un,vanRec,11);
+      frame_end(un,at);
+    }
+  }
   /* shots ( to be seen and heard , so a lost one is no loss ) , ammo crates and rockets */
   for (uint32_t i=0; i<nShot; i++)
   {
@@ -2274,11 +2858,6 @@ static void build_view(uint32_t v,struct wctx * w)
   buf_u8(un,layers[v]);
   frame_end(un,a);
 
-  /* this tick's view replaces last tick's */
-  uint64_t * t = view->vis; view->vis = view->visNew; view->visNew = t;
-  uint32_t c = view->visCap; view->visCap = view->visNewCap; view->visNewCap = c;
-  view->visCount = view->visNewCount;
-
   const int64_t tBuilt = now_ns();
   const uint64_t sent0 = tx_send_ns(w->tx);
   w->bytes += tx_client(w->tx,sessOf[v],ev->p,ev->len,un->p,un->len,tick);
@@ -2289,7 +2868,8 @@ static void build_view(uint32_t v,struct wctx * w)
 }
 
 /* The worker pool. The tick thread hands out viewers in chunks through one atomic counter and works on
- * them itself too ; each worker sends what it built before it reports back , so when the fan-out returns
+ * them itself too. Viewers go out in the grid's order , so a chunk is players standing near each other , who
+ * scan the same rows of cells while they are still in this core's cache ; each worker sends what it built before it reports back , so when the fan-out returns
  * the whole tick is with the kernel. */
 #define FAN_CHUNK 32
 
@@ -2310,7 +2890,7 @@ static void run_jobs(struct wctx * w)
     if (start>=jobEnd) { break; }
     uint32_t end = start+FAN_CHUNK;
     if (end>jobEnd) { end=jobEnd; }
-    for (uint32_t v=start; v<end; v++) { if (alive[v]) { build_view(v,w); } }
+    for (uint32_t k=start; k<end; k++) { build_view(gSlot[k],w); }
   }
   tx_flush(w->tx);
 }
@@ -2338,7 +2918,7 @@ static void * worker_main(void * arg)
 static uint64_t fanout(void)
 {
   atomic_store(&jobNext,0);
-  jobEnd = maxSlot;
+  jobEnd = cellStart[GRID*GRID];          /* everyone alive , in grid order : neighbours read the same cells */
   for (unsigned int i=0; i<nWorkers; i++) { wctxs[i].bytes = 0; }
   if (nWorkers>1)
   {
@@ -2406,6 +2986,10 @@ static void publish(double avgTick,double worstTick,double avgFan,uint32_t late,
   s.knockouts = statKnockouts;
   s.cratesTaken = statCrates;
   s.guns = statGuns;
+  s.vans = statVans;
+  s.vansCracked = statVansCracked;
+  s.stashed = statStashed;
+  s.jacks = statJacks;
   const float cellSize = WORLD_SIZE / DENSITY_GRID;
   for (uint32_t i=0; i<maxSlot; i++)
   {
@@ -2447,9 +3031,14 @@ int game_run(uint64_t seed,unsigned int workers)
   raceRng = rng ^ 0xC2B2AE3D27D4EB4FULL;
   raceDist = (uint16_t *) malloc(sizeof(uint16_t)*GRID*GRID);
   raceQueue = (uint32_t *) malloc(sizeof(uint32_t)*GRID*GRID);
+  vanDist = (uint16_t *) malloc(sizeof(uint16_t)*GRID*GRID);
+  vanRng = rng ^ 0x165667B19E3779F9ULL;
+  lockups_init();
+  vanNextAt = vanFirstSecs*TICK_HZ;
 
   if (workers<1) { workers=1; }
   nWorkers = workers;
+  checkVis = (getenv("STARFALL_CHECKVIS")!=0) && (atoi(getenv("STARFALL_CHECKVIS"))!=0);
   wctxs = (struct wctx *) calloc(nWorkers,sizeof(struct wctx));
   if (wctxs==0) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
   for (unsigned int i=0; i<nWorkers; i++)
@@ -2458,6 +3047,7 @@ int game_run(uint64_t seed,unsigned int workers)
     w->stamp    = (uint64_t *) calloc(MAX_SLOTS,sizeof(uint64_t));
     w->sends    = (uint32_t *) malloc(sizeof(uint32_t)*MAX_SLOTS);
     w->enters   = (uint32_t *) malloc(sizeof(uint32_t)*MAX_SLOTS);
+    w->leaves   = (uint32_t *) malloc(sizeof(uint32_t)*MAX_SLOTS);
     w->chatFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
     w->hornFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
     w->shotFrom = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+1));
@@ -2465,7 +3055,7 @@ int game_run(uint64_t seed,unsigned int workers)
     w->candK    = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+SIMD_SLACK));
     w->candD2   = (float *) malloc(sizeof(float)*(MAX_SLOTS+SIMD_SLACK));
     w->tx       = tx_new();
-    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->chatFrom) || (!w->hornFrom) || (!w->shotFrom) || (!w->healthOf) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
+    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->leaves) || (!w->chatFrom) || (!w->hornFrom) || (!w->shotFrom) || (!w->healthOf) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
     if (i>0)
     {
       pthread_t th;
@@ -2525,18 +3115,21 @@ int game_run(uint64_t seed,unsigned int workers)
       lastAvgFan  = sumFan / ticksInReport;
       lastMBps = mbps;
       lastBpp = (online>0) ? (double) (bytes-lastBytes) / secs / online : 0.0;
-      /* where the fan-out's CPU time went , summed over the workers , per tick : a sleeping worker costs nothing */
-      uint64_t scan = 0 , pack = 0 , send = 0;
+      /* where the fan-out's time went , summed over the workers , per tick ( wall clock , so a worker preempted
+       * mid-viewer counts the wait ; the send is also given as the CPU the workers used in it ) */
+      uint64_t scan = 0 , pack = 0 , send = 0 , sendCpu = 0;
       for (unsigned int i=0; i<nWorkers; i++)
       {
-        scan += wctxs[i].scanNs; pack += wctxs[i].packNs; send += tx_take_send_ns(wctxs[i].tx);
+        scan += wctxs[i].scanNs; pack += wctxs[i].packNs; send += tx_take_send_ns(wctxs[i].tx); sendCpu += tx_take_send_cpu_ns(wctxs[i].tx);
         wctxs[i].scanNs = wctxs[i].packNs = 0;
       }
       double per = (ticksInReport>0) ? 1e6 * ticksInReport : 1.0;
-      fprintf(stderr,"tick %u | online %u | avg tick %.2fms ( fan-out %.2fms : cpu scan %.2f pack %.2f send %.2f ms ) | worst %.2fms | late %u | out %.1f MB/s ( %.0f B/player/s ) | conns +%llu -%llu | slow-kicks %llu | tx-drops %llu\n",
-              tick,online,lastAvgTick,lastAvgFan,(double) scan/per,(double) pack/per,(double) send/per,worst,late,mbps,lastBpp,
+      char visNote[64] = "";
+      if (checkVis) { snprintf(visNote,sizeof(visNote)," | view misses %llu",(unsigned long long) atomic_load(&visMisses)); }
+      fprintf(stderr,"tick %u | online %u | avg tick %.2fms ( fan-out %.2fms : scan %.2f pack %.2f send %.2f ( cpu %.2f ) ms ) | worst %.2fms | late %u | out %.1f MB/s ( %.0f B/player/s ) | conns +%llu -%llu | slow-kicks %llu | tx-drops %llu%s\n",
+              tick,online,lastAvgTick,lastAvgFan,(double) scan/per,(double) pack/per,(double) send/per,(double) sendCpu/per,worst,late,mbps,lastBpp,
               (unsigned long long) atomic_load(&netStats.accepted),(unsigned long long) atomic_load(&netStats.closed),
-              (unsigned long long) atomic_load(&netStats.slowKicks),(unsigned long long) atomic_load(&netStats.txDrops));
+              (unsigned long long) atomic_load(&netStats.slowKicks),(unsigned long long) atomic_load(&netStats.txDrops),visNote);
       lastBytes = bytes;
       lastReport = now;
       sumTick = sumFan = worst = 0.0;

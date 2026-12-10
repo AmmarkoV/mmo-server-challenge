@@ -77,7 +77,7 @@ static const char observatory[] =
 "document.getElementById('s').innerHTML=[['tick',s.tick],['parolees online',s.online],['driving',s.driving],['avg tick (ms)',s.avg_tick_ms],"
 "['worst tick (ms)',s.worst_tick_ms],['avg fan-out (ms)',s.avg_fanout_ms],['late ticks',s.late_ticks],"
 "['out (MB/s)',s.mb_out_per_sec],['bytes/player/s',Math.round(s.bytes_per_player_per_sec)],['hustles',s.uses],"
-"['briefcases',s.legendaries],['bags of cash',s.mythics],['busted',s.busts],['cars sold',s.cars],['runs delivered',s.runs],['police chases',s.chases],['picked up by the police',s.cop_busts],['police cars out',s.cops],['resprays',s.sprays],['tip-offs',s.tips],['bounties paid',s.bounties],['street races run',s.races],['race entries',s.racers],['guns sold',s.guns],['shots fired',s.shots],['knockouts',s.knockouts],['ammo crates taken',s.crates_taken]].map(r=>'<tr><td class=k>'+r[0]+'</td><td class=v>'+r[1]+'</td></tr>').join('');"
+"['briefcases',s.legendaries],['bags of cash',s.mythics],['busted',s.busts],['cars sold',s.cars],['runs delivered',s.runs],['police chases',s.chases],['picked up by the police',s.cop_busts],['police cars out',s.cops],['resprays',s.sprays],['tip-offs',s.tips],['bounties paid',s.bounties],['street races run',s.races],['race entries',s.racers],['guns sold',s.guns],['shots fired',s.shots],['knockouts',s.knockouts],['ammo crates taken',s.crates_taken],['armoured vans out',s.vans],['vans cracked',s.vans_cracked],['cash put in lockups',s.stashed],['cars jacked',s.jacks]].map(r=>'<tr><td class=k>'+r[0]+'</td><td class=v>'+r[1]+'</td></tr>').join('');"
 "document.getElementById('b').innerHTML=w.board.map((p,i)=>'<tr><td class=k>'+(i+1)+'</td><td>'+esc(p.name)+'</td><td class=v>'+p.balance+'</td></tr>').join('');"
 "}catch(e){}setTimeout(tick,1000)}tick();</script></body></html>";
 
@@ -143,6 +143,10 @@ static void AnswerStats(struct AmmServer_APIResponse * res)
   WriteLiteral(res,",\"shots\":");                  AmmServer_APIResponseWriteInteger(res,(long long) s.shots);
   WriteLiteral(res,",\"knockouts\":");              AmmServer_APIResponseWriteInteger(res,(long long) s.knockouts);
   WriteLiteral(res,",\"crates_taken\":");           AmmServer_APIResponseWriteInteger(res,(long long) s.cratesTaken);
+  WriteLiteral(res,",\"vans\":");                   AmmServer_APIResponseWriteInteger(res,(long long) s.vans);
+  WriteLiteral(res,",\"vans_cracked\":");           AmmServer_APIResponseWriteInteger(res,(long long) s.vansCracked);
+  WriteLiteral(res,",\"stashed\":");                AmmServer_APIResponseWriteInteger(res,(long long) s.stashed);
+  WriteLiteral(res,",\"jacks\":");                  AmmServer_APIResponseWriteInteger(res,(long long) s.jacks);
   WriteLiteral(res,",\"datagrams_out\":");          AmmServer_APIResponseWriteInteger(res,(long long) atomic_load(&netStats.datagramsOut));
   WriteLiteral(res,",\"datagrams_in\":");           AmmServer_APIResponseWriteInteger(res,(long long) atomic_load(&netStats.datagramsIn));
   WriteLiteral(res,",\"tx_drops\":");               AmmServer_APIResponseWriteInteger(res,(long long) atomic_load(&netStats.txDrops));

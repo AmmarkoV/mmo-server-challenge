@@ -13,7 +13,7 @@ when the word goes round about **the job** somewhere in the city, get there.
 | **Language** | C11 (gcc 13, `-O3 -march=native -flto`, `-ffp-contract=off`) |
 | **Game transport** | Plain Linux UDP sockets: `recvmmsg`, `sendmmsg` + UDP GSO, one receive thread per port |
 | **Batch kernels** | SIMD: AVX-512 on the official Ice Lake box, AVX2 elsewhere, checked bit for bit against a scalar reference at build time |
-| **Terrain** | Out on Parole's city as the core terrain map: every house, shop, tower and warehouse is solid, you walk anywhere else, cars keep to the asphalt |
+| **Terrain** | Out on Parole's city as the core terrain map: every house, shop, tower and warehouse is solid, you walk or drive anywhere else (off the asphalt a car is slower) |
 | **Browser client** | a **3D city in three.js** (`web/index.html`), and the original top-down 2D client (`web/2d.html`) |
 | **Browser transport** | a **WebSocket on the HTTP port**: AmmarServer upgrades `/ws` and hands the socket to `src/ws.c`, so browsers play without the bridge; the challenge's bridge works too |
 | **HTTP side** | [AmmarServer](https://github.com/AmmarkoV/AmmarServer) in API mode (pinned commit), serving **the game itself**, the live **observatory** and JSON |
@@ -31,10 +31,11 @@ WebGL, and anyone who prefers the map view, can use `/2d.html`.
 | **in a car** | **W** gas, **S** brake then reverse, **A / D** steer, **Space** (or Shift) handbrake, **H** horn, **R** take a run for Dale (again to call it off) |
 | **drag the mouse** | look around · **mouse wheel** camera distance · **V** chase camera / overhead |
 | **Space** (or E) | hustle (the core USE, once a second); in a car Space is the handbrake, E still hustles |
-| **F** | get in your car (on any road) or get out |
+| **F** | get in your car or get out (anywhere you can stand). On foot beside somebody else's car that's stopped or crawling: drag them out and drive off in it |
 | **B** | Dale's lot: buy a car, number keys pick one |
 | **T** | tip the police off about the nearest player within 150 units who has a star or more (their name tag says so) |
 | **G** | enter the street race, at its start line in your car (again to pull out before the start) |
+| **K / L** | at a lockup (a green garage door): put all your cash away / take it all out |
 | **C** | Dale's counter: buy a gun, number keys pick one |
 | **1–7** | take a weapon in hand (fists, pistol, SMG, shotgun, rifle, sniper, launcher) |
 | **click** | fire, on foot (hold for the automatics). With a gun out, **drag the right button** to look; with fists, a click without dragging punches |
@@ -90,9 +91,41 @@ the line in a car when it goes gets the $50 back. Everyone sees who won, and how
 watches where racers are: they move by the same core rule as everybody, so a race is won on the route and the
 driving.
 
-**Cars** come from Dale's lot, cash only, and Dale delivers to wherever you are: a Compact ($300), a Hatchback ($450),
+**The armoured van.** Every few minutes a security van loads up with the takings ($2,400 to $3,600) on a wide
+street somewhere, and the feed tells everyone where. A blue beam over the rooftops and a square on the minimap mark it.
+It loads for 30 seconds with its doors shut, and nothing gets through its armour while it does, so that's the time to
+get a crew together. Then it pulls out for another part of the city 2,500 to 4,000 units away, by the streets, at
+72 units/s. A car flat out catches it, and so does anyone on foot. It's solid: you can't drive or walk through it, so
+you can box it in, but it won't stop for you either (it drives over whoever doesn't get out of its way: the server
+moves players only by the core's rule, so it's your own client that keeps you out of the van, as it does a wall). Its armour takes 450 of anything: bullets, punches,
+and rockets at double. Every hit on it puts 20 heat on whoever landed it, so a crew working on it soon has the
+police on them. When the armour gives, the van stops dead, its back doors swing open and its cash goes all over the
+street in ten bags, for whoever gets there. Every bag has a **dye pack** in it: picking one up puts 90 heat on you, so
+whoever ends up with the money has the police after them. The whole server hears who cracked it. If it gets where it's
+going, or runs out of time, nobody gets anything, and the next one loads two and a half minutes later. Like the
+police, the van is the game's own: it is never a player, never in STATE, and nothing about it moves anybody.
+
+**Lockups.** Six lock-up garages, green doors on buildings with a ring on the pavement in front, are spread over the
+city. The server finds them on the terrain map at start: the nearest bit of pavement to each of six points with a
+building behind it and the street in front. At one, on foot or in a car, **K** puts all your cash in your lockup and
+**L** takes it all out. What's in your lockup is safe: busts, the police and knockouts only ever take cash. But not
+with a star on you, or you'd lead them straight to it. So the van's money has to be cooled off before it's banked.
+Dale (cars and guns) takes whatever your cash doesn't cover out of your lockup himself, wherever you are. A lockup lasts
+as long as your connection does, like everything else.
+
+**Carjacking.** On foot beside somebody's car, **F** drags the driver out and you drive off in it, if
+it's stopped or going 50 units/s or less (half speed): a car flat out can't be jacked, so park at the kerb to hustle
+and you're taking a chance. The panel over your health says when you're near enough and whether they're too fast. The
+two of you swap cars: you get theirs, they get the one you left at the kerb, or nothing if you didn't have one (and then
+it's back to Dale's lot, or jack one of their own). It puts 150 heat on you, a star and a half, so whoever you jacked can
+**T** tip the police off and make it three. For 3 seconds nobody can drag you out of it, time to put your foot down,
+because after that they can take it straight back. They can't be jacked again for 10 seconds, and you can't jack
+another for 5. Everyone hears about it in the feed.
+
+**Cars** come from Dale's lot, cash only (or your lockup), and Dale delivers to wherever you are: a Compact ($300), a Hatchback ($450),
 a Sedan ($700), a Wagon ($900), a Pickup ($1,200), a Minivan ($1,500), an SUV ($2,200) or an Off-roader ($3,500).
-These are Out on Parole's own models. A car keeps to the asphalt, it cools your heat four times faster, and everyone
+These are Out on Parole's own models. A car goes anywhere you can walk, lawns, plazas and the beach included, but off
+the asphalt its top speed drops to 60% (75% for the Pickup and the SUV, 95% for the Off-roader). It cools your heat four times faster, and everyone
 sees what you drive. It handles like a car (see [Driving](#driving)): it pulls away, coasts, brakes, reverses slowly,
 turns tighter when it's slow, drifts on the handbrake and stops dead against a wall. **H** sounds the horn: everyone
 within 150 units hears it.
@@ -163,11 +196,12 @@ same city over the challenge's 10,000 × 10,000 world:
   every industrial lot, the police station and the hospital: 1,061 buildings, 10.1% of the map. Everything else,
   yards, parking, plazas, sand and the park, is open on foot, so what the 3D city shows as a wall is a wall.
 
-`terrain.txt` (`docs/CORE.md` → Terrain) is `3` for asphalt (on foot or in a car), `1` for everywhere else you can
-stand, and `0` for a solid building. Its header is `free 1`: walking (layer 0) is free, and a car (layer 1) is
-locked until you buy one, with your own cash, through the `BUY` extension. So `LAYER 1` gets `REJECT(0x04, 16)` off
-the asphalt and `REJECT(0x04, 17)` on it until you own a car, and layers 2 and 3 get `16` everywhere. 34.9% of the
-city is asphalt, so a locked-layer cell is never far from anyone. The job can land anywhere you can stand. A draw
+`terrain.txt` (`docs/CORE.md` → Terrain) is `3` for everywhere you can stand (on foot or in a car) and `0` for a solid
+building. Its header is `free 1`: walking (layer 0) is free, and a car (layer 1) is locked until you buy one, with your
+own cash, through the `BUY` extension. So `LAYER 1` gets `REJECT(0x04, 17)` until you own a car, and layers 2 and 3
+get `16` everywhere. Which open cells are asphalt (34.9% of the city) is in `roads.txt`, the game's own, beside it:
+the police and the armoured van drive by it, street races, body shops and lockups are placed by it, and the 3D client
+draws lawns, pavement and sand from the same plan and slows a car down on them. The job can land anywhere you can stand. A draw
 that lands on a solid building is drawn again, as the core's hotspot path says, and the server ports the reference
 `HotspotPath` and `snap_hotspot` exactly.
 
@@ -194,6 +228,36 @@ interpolated between updates. Your own position is **predicted** (below). The ch
 would hide you, and only then comes closer. Behind the wheel, it swings round behind the car and widens with speed. The 20-minute
 day ends in dusk and a night lit by street lamps, windows, headlights and the job's beam of light, which you can see
 across the city.
+
+**Crowds.** Nobody's view is capped (the core says everyone within 150 units), so at a busy job a browser has hundreds
+of people in view. Everybody else on foot is drawn **instanced**: one mesh each for legs, arms, torsos, heads, hair and
+hustle rings, every person writing their parts' matrices and colours each frame, only the ones in the camera's view.
+Any crowd is the same dozen draw calls, shadows included. Name tags go to the nearest 40, and before them to anyone
+who matters (stars, BUSTED, hurt, knocked out, talking, honking, the one **T** would tip off or **F** would jack). Measured
+with `?perf=1` and `&crowd=N&dense=1` (N people packed within 150 units), the frame's own time (script plus the render
+call, so the GPU's work isn't in it):
+
+| people within 150 | before: frame, draw calls | now: frame, draw calls |
+|---|---|---|
+| 100 | 6.0 ms, 492 | 3.4 ms, 141 |
+| 470 | 21.8 ms, 1,838 | 3.7 ms, 141 |
+| 1,000 | 43.6 ms, 3,768 | 4.1 ms, 141 |
+
+Live, a browser at the job with tide-bot holding 3,000 bots on the server had 150 to 370 people in view: frames of
+3.4 to 6.1 ms, 125 to 150 draw calls, and over the socket 33 KB/s, 2,500 STATE records a second and about 5 ms a second
+to decode them.
+
+Cars are drawn the same way (the **fleet**): each model's body is baked into one geometry per material (paint, glass,
+lamps, trim), drawn instanced, and the wheels and hubs of every car of every model are two more instanced meshes with
+four instances a car. Each car keeps its own roll, pitch, steering and wheel spin; police cars are one more kind, their
+light bars still flashing together. Only your own car is a model of its own (it has brake and reversing lights). With
+`&crowd=N&dense=cars` (N cars within 250 units):
+
+| cars within 250 | before: frame, draw calls | now: frame, draw calls |
+|---|---|---|
+| 30 | 3.6 ms, 333 | 2.4 ms, 162 |
+| 100 | 10.4 ms, 740 | 2.1 ms, 170 |
+| 300 | 24.4 ms, 1,952 | 4.4 ms, 170 |
 
 **Prediction.** `web/game3d.js` rebuilds the terrain map from `city.json` exactly as `src/citygen.c` writes
 `terrain.txt` (checked: zero cells differ), and runs the core movement rule on it, in f32 like the server
@@ -222,9 +286,16 @@ None of it uses sound files.
 
 three.js comes from `build.sh` (release r170, checked by SHA-256) into `web/vendor/` with its MIT licence and a
 gzipped copy. `?view=x,y[,yaw]` looks at a spot of the city without joining, and `&crowd=N` stands N people and cars
-there; they're for screenshots and checking models. `&cops=N` adds N police cars, and `&shops=x0,y0,x1,y1,v` adds a booth, and `&race=x,y;x,y;…` lays out a race (`&next=k` as a racer heading for point k, `&entered=1` entered and waiting). `?demo` plays by itself (`?demo=cops` hustles until the police come first): it buys the Compact, walks to the
+there; they're for screenshots and checking models. `&cops=N` adds N police cars, `&shops=x0,y0,x1,y1,v` adds a booth, `&lockups=x,y;x,y;…` adds lockups,
+`&jack=dx,dy[,angle,model]` parks somebody's car that far off (for the carjack prompt), `&van=x,y[,hp,angle]` stands the armoured van there (`&loading=1` still loading, `&open=1` cracked with its bags out), and `&race=x,y;x,y;…` lays out a race (`&next=k` as a racer heading for point k, `&entered=1` entered and waiting). `?demo` plays by itself (`?demo=cops` hustles until the police come first, and `?demo=job` only walks into the job and stays there, following it when it moves, for watching a crowd): it buys the Compact, walks to the
 nearest street, gets in, takes a run and drives about, for trying the driving on a machine with no keyboard (start the
 server with `START_CASH=300` or more).
+
+**`?perf=1`** puts a panel on the screen, refreshed every second, with what drawing and the network cost: frames a second, the frame's own time
+split into the players (moving their models and name tags), the WebGL render call and the rest, draw calls and
+triangles, how many players are in view and how many name tags show, and the socket's KB/s, messages, STATE records
+and decode time a second. `?name=x&perf=1&demo=job` with tide-bot holding a few thousand bots puts a browser in the
+thick of the biggest crowd there is.
 
 ## The WebSocket endpoint
 
@@ -253,7 +324,7 @@ AmmarServer runs in API mode on `HTTP_PORT` (default `PORT + 1000`, so **8000**)
 | `GET /ws` (upgrade) | the game's WebSocket, handed to `src/ws.c` (see above) |
 | `GET /observatory` | a live heat map of where everyone is, the job, the leaderboard and the server's own numbers |
 | `GET /world.json` | a 100 × 100 density map, the job, the leaderboard |
-| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups, street races run and entries, guns sold, shots, knockouts and ammo crates taken |
+| `GET /stats.json` | tick time, fan-out time, late ticks, MB/s and bytes per player per second, datagrams in/out, drops, and the game: hustles, busts, cars, runs, police chases, cars out and pick-ups, street races run and entries, guns sold, shots, knockouts, ammo crates taken, armoured vans out and cracked, cash put in lockups, and cars jacked |
 | `GET /health` | `ok` |
 
 API mode answers every request from one event loop thread and one C callback (`src/http.c`). The files in `web/` are
@@ -267,12 +338,12 @@ still work).
 ## Architecture
 
 ```
- 16 x udp-rx thread (one per port)       tick thread (20 Hz)                     fan-out workers (one per CPU)
+ 2 x udp-rx thread (8 ports each)        tick thread (20 Hz)                     fan-out workers (one per CPU)
  ───────────────────────────────         ─────────────────────────────           ───────────────────────────────
- recvmmsg 64 at a time                   1. move the job (seeded path)           take 32 viewers at a time from
- cookie handshake (SipHash, stateless)   2. drain the inboxes: joins, MOVE,      one atomic counter:
+ recvmmsg 64 at a time, 2 ms naps        1. move the job (seeded path)           take 32 viewers at a time, in
+ cookie handshake (SipHash, stateless)   2. drain the inboxes: joins, MOVE,      grid order, from one counter:
  acks, reliable reordering                  USE, LAYER, BUY, chat, leaves          AOI filter (SIMD) per grid row
- parse frames -> 150-byte events         3. move everyone on the map (SIMD)        enter / leave diff (stamps)
+ parse frames -> 150-byte events         3. move everyone on the map (SIMD)        155 every 4th tick, else 50
  rate limits, 5 s idle timeout           4. grid: cells (SIMD), counting sort,     INFO / LEAVE / CHAT (reliable)
  ── inbox (mutex, once per pass) ──>        records encoded once, in cell order    STATE (SIMD copies) + TICK_END
                                          5. fan-out ──────────────────────────>    pack 1,400-byte segments
@@ -289,16 +360,33 @@ still work).
   highest ack the client sent, and a kill flag. A receive thread forgets a session before telling the tick
   thread to free it, so neither side ever holds a pointer the other has freed.
 - **Struct-of-arrays world.** Positions, directions, ids and flags are flat arrays by slot. Each tick a
-  counting sort over the 400 × 400 grid of 25-unit cells lays out positions, ids, the far-ring flag and the
+  counting sort over the 400 × 400 grid of 25-unit cells lays out positions, ids, the per-tick flags (just arrived, chat, horn, shot, health) and the
   13-byte STATE record (encoded once, padded to 16) in cell order. A viewer's scan then reads memory in order
   and touches nothing else but one stamp per neighbour in range.
-- **Incremental visibility.** Each worker keeps a stamp per slot (`generation << 32 | id`). Last tick's
-  visible list is stamped "was", the scan restamps whoever is still in view "kept", and whoever is left with
-  "was" gets a LEAVE. There are no hash maps and no sorting, and a reused slot can't be confused with its
-  previous owner because the id is in the stamp. 150 units to enter, 155 to stay, so there's no flicker.
-- **Distance tiers.** Within 50 units a record goes every tick. From 50 to 155 it goes on the target's 5 Hz
-  turn, staggered by id (`(tick + id) % 4 == 0`) so every tick carries a quarter of the far ring. New arrivals
-  get a record (and an INFO) immediately.
+- **A full survey every 4th tick, the near ring in between.** The core lets entering and leaving view take up
+  to 4 ticks and asks for a far-ring position every 4th tick, so each viewer does the 155-unit scan only on its
+  own turn (`(tick + id) % 4 == 0`, a quarter of the players each tick, and on each of its first 4 ticks where it
+  is: joined, or woke in hospital). That scan works out who came into view (150 to enter, 155 to stay, so there's
+  no flicker) and who left, and sends a record for everyone in view. On the other three ticks only the 50-unit
+  ring is scanned, for its every-tick records, and the view list stands. Nobody can be within 50 and not in view
+  unless they arrived in the last 4 ticks: the last survey was at most 3 ticks ago and both of you move at most 5
+  units a tick, so they were within 80 then and the survey let them in. Only those players (a grid flag) are
+  looked up, and let in at once if they aren't. Chat, horns, shots and health from anyone in view still arrive
+  every tick: the few players doing one of those this tick are on a list that every viewer checks.
+  `STARFALL_CHECKVIS=1` makes the server check that rule on every near-ring tick and log the misses; in the
+  conformance check and a 6,000-player hold there were none. Every other entry we read
+  does the same; it cut the visibility work to a third.
+- **Incremental visibility.** Each worker keeps a stamp per slot (`generation << 32 | id`). The visible list
+  from the last survey is stamped "was", the scan restamps whoever is still in view "kept", and whoever is left
+  with "was" gets a LEAVE. There are no hash maps and no sorting, and a reused slot can't be confused with its
+  previous owner because the id is in the stamp.
+- **Viewers in grid order.** Workers take viewers 32 at a time in the grid's order, so a chunk is players
+  standing near each other who scan the same rows of cells. (Measured locally it made no difference either way at
+  4,000 players; it is kept because it costs nothing.)
+- **Two receive threads.** Each reads its 8 ports in turn without waiting and naps 2 ms after a pass that
+  found something (unless a port filled a whole batch), so the next pass reads batches. Without the nap the two
+  threads spun flat out on two of the 8 CPUs; with 16 threads, one per port, the same CPUs went on waking up for a
+  few datagrams each. `RX_THREADS` changes the count.
 - **One buffer per client per tick, one syscall per 32 clients.** A client's reliable messages (new ones,
   and any unacked for 5 ticks) and its STATE / TICK_END frames are packed into 1,400-byte segments of one
   buffer, with STATE split by record to fill each datagram. The kernel cuts that buffer into datagrams itself
@@ -342,10 +430,35 @@ loopback every `sendmmsg` also pays for the receiving side's kernel work.
 | the city map with solid houses and shops (10.1% blocked): `--mode check` | **CONFORMANT**, every core check passed |
 | the same map, `--mode hold --count 6000 --secs 90 --warmup instant` | **PASS**: tick jitter p99 41 ms, 100% of 6.7 M visibility checks, 16.9 KB/player/s |
 | with the police (bots hustle into three stars and get picked up): `--mode check` | **CONFORMANT**, 13 chases, 11 bots picked up |
+| with the armoured van loading and driving over the bots, and the lockups: `--mode check` | **CONFORMANT**, every core check passed |
+| with carjacking: `--mode check` | **CONFORMANT**, every core check passed (bots never own a car, so they're never jacked) |
 | with the police, `--mode hold --count 6000 --secs 90 --warmup instant` | **PASS**: tick jitter p99 40 ms, 100% of 4.1 M visibility checks, up to 51 police cars out, 96 bots picked up; the police take about 1.4 ms of a tick together with the rest of the simulation |
 
-The server logs where its fan-out time goes every 5 s (`cpu scan / pack / send`, summed over the workers).
-At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the kernel's send path dominates.
+The server logs where its fan-out time goes every 5 s (`scan / pack / send ( cpu )`, summed over the workers per
+tick: wall clock, so a worker preempted mid-viewer counts the wait, and the send also as the CPU the workers used
+in it). Before the 4-tick survey, at 6,000 players locally it was about 45 / 7 / 115 ms per tick.
+
+**The 4-tick survey and two receive threads**, measured back to back on the same build: the server pinned to 4
+cores (8 threads, like the scoring box), `tide-bot` on the other 2, 4,000 players with the crowd formed at the
+job (this box can't generate more bots than that with 4 threads):
+
+| | full survey every tick, 16 receive threads | 4-tick survey, 2 receive threads |
+|---|---|---|
+| tick, average | 12.1 to 16.5 ms | 9.1 to 9.3 ms |
+| tick, worst | 17 to 23 ms | 15 to 17 ms |
+| visibility work, CPU per tick | 27 to 40 ms | 10 to 11.5 ms |
+| send, CPU per tick | 49 to 67 ms | 44 ms |
+
+Unpinned on the whole box afterwards:
+
+| Run | Result |
+|---|---|
+| `--mode ramp --start 4000 --step 2000` | 4,000 / 6,000 / **8,000 pass** (8,000 failed before, p95 52 ms); 10,000 **VOID**, the load generator overloaded, with the server at tick jitter p95 27 ms, p99 36 ms and 100% visibility (tick 27 to 34 ms of the 50, 290 to 550 MB/s, 29 to 55 KB/player/s) |
+| `--mode hold --count 6000 --secs 90 --warmup instant`, `STARFALL_CHECKVIS=1` | **PASS**: tick jitter p99 30 ms (41 before), 100% of 4.9 M visibility checks, 0 view misses |
+| `--mode check`, `STARFALL_CHECKVIS=1` | **CONFORMANT**, every core check passed, 0 view misses |
+
+At 10,000 the packing (cutting each client's buffer into datagrams, with the reliable lane) is as big as the
+visibility work, about 60 to 75 ms per tick: that is the next thing to look at.
 
 ## Files
 
@@ -355,6 +468,7 @@ At 6,000 players locally it was about 45 / 7 / 115 ms of CPU per tick, so the ke
 | `src/terrain.c` | the terrain map: loading `terrain.txt`, and the hotspot's redraw and snap rules |
 | `src/citygen.c` | Out on Parole's `world.c` → `terrain.txt` and `web/city.json`, with the core's map checks (run by `build.sh`) |
 | `terrain.txt` | the core terrain map (the bots load it too) |
+| `roads.txt` | which open cells are asphalt, for the game's own drivers (not part of the core) |
 | `web/city.json` | the client's plan of the city |
 | `src/net.c` | the UDP transport: handshake, reliable lane, receive threads, the packer, `sendmmsg` + GSO |
 | `src/game.c` | the world, the tick loop, the grid, the fan-out and its worker pool |
@@ -375,10 +489,12 @@ sudo ./install.sh                          # build-essential cmake git ca-certif
 HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game and ws://…/ws on http://localhost:8000/
 ```
 
-`run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `HTTP_PORT` (`0` turns AmmarServer
+`run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `ROADS` (the road map, default `roads.txt`), `RX_THREADS` (receive
+threads, default 2, the 16 ports shared out between them), `STARFALL_CHECKVIS` (`1` checks the near-ring rule on
+every tick and logs `view misses`; for testing, it costs a stamp of every view), `HTTP_PORT` (`0` turns AmmarServer
 and with it the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
 `START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts
-at 0), `DEATH_DROP` (a knockout drops 1/N of the player's cash, default 4) and `RACE_COUNTDOWN` (seconds from a street race's announcement to its start, default 60). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
+at 0), `DEATH_DROP` (a knockout drops 1/N of the player's cash, default 4), `RACE_COUNTDOWN` (seconds from a street race's announcement to its start, default 60), `VAN_FIRST` (seconds from the start to the first armoured van, default 100) and `VAN_LOAD` (seconds an armoured van loads before it pulls out, default 30). `build.sh` honours `AMMARSERVER_SRC=/path/to/AmmarServer` to build against a local
 checkout instead of the pinned commit; CI and the scoring box set neither.
 
 `run.sh` loads `terrain.txt` from this folder (`TERRAIN=/path` loads another, `TERRAIN=open` runs the open map).
@@ -390,15 +506,15 @@ The server refuses to start without a map, so it can never run a different world
 | Dir | Op | Name | Payload |
 |---|---|---|---|
 | C→S | `0xA8` | CHAT | `str text` (1–120 bytes, no control characters, one per 2 s) |
-| C→S | `0xAA` | BUY | `u8 car` (1–8). `REJECT(0xAA, 1)` no such car, `REJECT(0xAA, 2)` not enough cash |
+| C→S | `0xAA` | BUY | `u8 car` (1–8). `REJECT(0xAA, 1)` no such car, `REJECT(0xAA, 2)` not enough cash, with your lockup. What cash does not cover comes out of the lockup (S_STASH why 3) |
 | C→S | `0xAB` | HORN | empty. Only in a car, at most twice a second, otherwise ignored |
 | C→S | `0xB0` | TIP | `u32 id`: tip the police off about that player. `REJECT(0xB0, 1)` not within 150 units (or yourself), `2` no stars, `3` one tip per 20 s |
 | C→S | `0xB4` | RACE | `u8` 1 enter the street race (in a car within 80 units of its start line, $50), 0 pull out before it starts (fee back). `REJECT(0xB4, 1)` no race taking entries, `2` not in a car at the start line, `3` not enough cash, `4` full (16 racers) |
 | C→S | `0xAC` | RUN | `u8` 1 take a run from Dale (or have the current one sent again), 0 call it off. `REJECT(0xAC, 1)` not in a car, or nowhere to send you from here |
 | S→C | `0xA3` | CHAT | `u32 fromId, str text`, to everyone within 150 units of the speaker |
-| S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 extra`, to everyone: `1` a bag of cash, `2` a car bought (`extra` = the car), `3` the job moved, `4` someone picked up by the police (`extra` = the cash they lost), `5` someone knocked out who lost $250 or more |
+| S→C | `0xA4` | FEED | `u8 type, u32 id, str name, u16 extra`, to everyone: `1` a bag of cash, `2` a car bought (`extra` = the car), `3` the job moved, `4` someone picked up by the police (`extra` = the cash they lost), `5` someone knocked out who lost $250 or more, `6` someone cracked the armoured van (`extra` = the cash in it, in tens), `7` the van got through (id 0), `8` someone jacked a car (`extra` = the car) |
 | S→C | `0xA5` | BOARD | `u8 n, n × (u32 id, u64 balance, str name)`, to everyone every 5 s and on join |
-| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you, 9 a race fee paid or given back, 10 race prize money, 11 bought a gun, 12 a knockout, 13 picked dropped cash up |
+| S→C | `0xA6` | WALLET | `u32 cash, u16 heat, u8 car, u8 why` to the player when it changes: `why` 0 joined, 1 hustled, 2 bought a car, 3 busted, 4 delivered a run, 5 picked up by the police, 6 a respray, 7 a bounty, 8 a tip-off put heat on you, 9 a race fee paid or given back, 10 race prize money, 11 bought a gun, 12 a knockout, 13 picked dropped cash up, 14 cash into or out of your lockup, 15 a carjacking changed your car (and heat) |
 | S→C | `0xA7` | RUN | `u8 state, f32 x, f32 y, u32 dueTick, u32 pay` to the player: `state` 0 called off, 1 on (where to, by when, the base pay), 2 delivered (`pay` with the time bonus), 3 too late |
 | S→C | `0xA9` | HORN | `u32 id`, to everyone within 150 units of the car (the driver too) |
 | S→C | `0xAD` | COPS | `u8 n, n × (u16 id, f32 x, f32 y, u8 heading, u8 state)`: the police cars within 450 units, every tick, unreliable, after STATE and before TICK_END. `heading` is 256ths of a turn; `state` 1 chasing, 2 driving off, plus `0x80` when it's after you. Police cars are not players: they never appear in STATE |
@@ -410,11 +526,18 @@ The server refuses to start without a map, so it can never run a different world
 | C→S | `0xB7` | SHOOT | `u8 zoomed, f32 angle, u32 seenTick`: one shot or punch. `REJECT(0xB7, 1)` in a car, `2` just knocked out, `3` empty with no spares. Too soon after the last one is ignored |
 | C→S | `0xB8` | WEAPON | `u8 weapon` (0 fists … 6 launcher): take it in hand |
 | C→S | `0xB9` | RELOAD | empty |
-| C→S | `0xBA` | ARMS | `u8 weapon`: buy it. `REJECT(0xBA, 1)` no such weapon, `2` not enough cash, `3` you have it |
+| C→S | `0xBA` | ARMS | `u8 weapon`: buy it. `REJECT(0xBA, 1)` no such weapon, `2` not enough cash, with your lockup, `3` you have it |
 | S→C | `0xBB` | ARMS | `u8 weapon, u8 owned, u8 reloadTicks, u8 why, 7 × (u8 magazine, u8 spare)` to the player on change |
 | S→C | `0xBC` | HEALTH | `u32 id, u8 hp, u8 what, u32 by` to everyone with `id` in view, and when a hurt player comes into view: `what` 0 how it stands, 1 hit, 2 knocked out |
 | S→C | `0xBD` | SHOT | `u32 id, u8 weapon, f32 x, f32 y, f32 ex, f32 ey` to everyone within 150 units of the shooter, unreliable; `weapon` 7 is an explosion at `(ex, ey)` |
-| S→C | `0xBE` | ORDNANCE | `u8 n, n × (u8 kind, u16 id, f32 x, f32 y)`: ammo crates (`kind` 1, twice a second), rockets (2, every tick) and dropped cash (3, twice a second) within 450 units, unreliable |
+| S→C | `0xBE` | ORDNANCE | `u8 n, n × (u8 kind, u16 id, f32 x, f32 y)`: ammo crates (`kind` 1, twice a second), rockets (2, every tick), dropped cash (3, twice a second) and the armoured van's bags (4, twice a second: a dye pack, 90 heat when you pick one up) within 450 units, unreliable |
+| S→C | `0xBF` | VAN | `u8 state, u32 van, f32 fromX, f32 fromY, f32 toX, f32 toY, u16 hpMax, u32 loot, u32 dueTick, u32 departTick, u32 by, str name`, to everyone, and on join while it's out: `state` 1 loading at `from` until `departTick` (no damage gets through), then on its way to `to` by `dueTick`; 2 cracked by `by` (`name`), the cash is on the street; 3 it got there; 0 the wreck is gone |
+| S→C | `0xC0` | VANPOS | `f32 x, f32 y, u8 heading, u16 hp`: unreliable, every tick to players within 450 units of the van and twice a second to everyone else, after STATE and before TICK_END |
+| C→S | `0xC1` | STASH | `u8` 1 put all your cash in your lockup, 0 take it all out, at a lockup (within 35 units). `REJECT(0xC1, 1)` not at a lockup, `2` a star or more on you (putting in), `3` nothing to move |
+| S→C | `0xC2` | STASH | `u32 stashed, u32 moved, u8 why` to the player: `why` 1 put in, 2 taken out, 3 Dale took `moved` for a car or a gun your cash didn't cover |
+| S→C | `0xC3` | LOCKUPS | `u8 n, n × (f32 x, f32 y)`: the lockups, once, on join |
+| C→S | `0xC4` | JACK | `u32 id`: drag them out of their car and drive off in it. On foot (else REJECT 1), within 24 of id in a car (2), id going 50 units/s or less over the last 4 ticks (3), standing on asphalt (4), and not while either of you is protected: id jacked in the last 10 s or got in by jacking in the last 3 s, or you jacked one in the last 5 s (5). It changes both players' layers, the only thing besides LAYER that does, and moves nobody |
+| S→C | `0xC5` | JACK | `u8 what, u32 id, u8 carNow, u8 carBefore` to both: `what` 1 you took id's car, 2 id took yours (`carNow` is theirs, or 0) |
 | S→C | `0xAE` | CHASE | `u8 what, u8 cars, u8 seen, u8 secondsLeft` to the player they're after: `what` 1 after you (every half second; `seen` 1 when one has eyes on you, `secondsLeft` until they give up), 2 you lost them, 3 picked up |
 
 **`flags` byte** (STATE and TICK_END): bits 0–2 are the jacket colour on foot, or the car model − 1 when driving.

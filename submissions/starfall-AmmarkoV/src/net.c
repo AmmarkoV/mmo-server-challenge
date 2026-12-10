@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/udp.h>
 #include <arpa/inet.h>
@@ -35,6 +36,8 @@ struct net_stats netStats;
 _Atomic uint32_t currentTick;
 
 static int socks[MAX_PORTS];
+unsigned int rxThreads = 2;             /* receive threads ( RX_THREADS ) , set before net_start */
+unsigned int nrxThreads = 0;            /* how many net_start started */
 static unsigned int nports = 0;
 static uint64_t cookieKey[2];
 static int64_t netStart = 0;
@@ -43,6 +46,14 @@ int64_t now_ns(void)
 {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC,&ts);
+  return (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+/* the CPU time the calling thread has used ( a system call , unlike now_ns : for once per batch , not per record ) */
+int64_t thread_cpu_ns(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts);
   return (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
@@ -247,6 +258,24 @@ static int deliver(struct rx * r,struct session * s,const uint8_t * body,uint32_
         {
           struct event * e = push_event(r,EV_RUN,s);
           e->u8 = pl[0];
+        }
+        break;
+      }
+      case C_STASH :
+      {
+        if (plen==1)
+        {
+          struct event * e = push_event(r,EV_STASH,s);
+          e->u8 = pl[0];
+        }
+        break;
+      }
+      case C_JACK :
+      {
+        if (plen==4)
+        {
+          struct event * e = push_event(r,EV_JACK,s);
+          e->seq = rd_u32(pl);
         }
         break;
       }
@@ -502,32 +531,48 @@ static void hand_over(struct rx * r)
 
 #define RX_BATCH 64
 #define RX_BUF   2048
+#define RX_NAP_NS 2000000L
+
+/* A receive thread looks after a run of ports ( RX_THREADS , default 2 , so 8 ports each ) : it reads each of
+ * them in turn without waiting. After a pass that found something it naps 2 ms ( unless a port filled a whole
+ * batch ) , so the next pass reads batches instead of a datagram or two per port : without the nap , with every
+ * client sending 20 moves a second , both threads spun flat out on two of the 8 CPUs. When a whole pass found
+ * nothing it sleeps in poll ( at most 10 ms , so sweeps and hand-overs still happen when nobody is talking ). Each port's sessions are still touched by one
+ * thread only. 16 threads , one per port , spent the 8 CPUs' time waking up for a few datagrams each. */
+struct rxgroup { unsigned int first,count; };
 
 static void * rx_main(void * arg)
 {
-  struct rx * r = (struct rx *) arg;
+  const struct rxgroup * g = (const struct rxgroup *) arg;
   struct mmsghdr msgs[RX_BATCH];
   struct iovec iov[RX_BATCH];
   struct sockaddr_in from[RX_BATCH];
+  struct pollfd pfd[MAX_PORTS];
   uint8_t * bufs = (uint8_t *) malloc(RX_BATCH*RX_BUF);
   if (bufs==0) { fprintf(stderr,"starfall: out of memory for receive buffers\n"); abort(); }
+  for (unsigned int j=0; j<g->count; j++) { pfd[j].fd = rxs[g->first+j].fd; pfd[j].events = POLLIN; }
   int64_t lastSweep = now_ns();
 
   for (;;)
   {
-    for (int i=0; i<RX_BATCH; i++)
+    int any = 0 , full = 0;
+    for (unsigned int j=0; j<g->count; j++)
     {
-      iov[i].iov_base = bufs+i*RX_BUF;
-      iov[i].iov_len  = RX_BUF;
-      memset(&msgs[i].msg_hdr,0,sizeof(msgs[i].msg_hdr));
-      msgs[i].msg_hdr.msg_name    = &from[i];
-      msgs[i].msg_hdr.msg_namelen = sizeof(from[i]);
-      msgs[i].msg_hdr.msg_iov     = &iov[i];
-      msgs[i].msg_hdr.msg_iovlen  = 1;
-    }
-    int got = recvmmsg(r->fd,msgs,RX_BATCH,MSG_WAITFORONE,0);
-    if (got>0)
-    {
+      struct rx * r = &rxs[g->first+j];
+      for (int i=0; i<RX_BATCH; i++)
+      {
+        iov[i].iov_base = bufs+i*RX_BUF;
+        iov[i].iov_len  = RX_BUF;
+        memset(&msgs[i].msg_hdr,0,sizeof(msgs[i].msg_hdr));
+        msgs[i].msg_hdr.msg_name    = &from[i];
+        msgs[i].msg_hdr.msg_namelen = sizeof(from[i]);
+        msgs[i].msg_hdr.msg_iov     = &iov[i];
+        msgs[i].msg_hdr.msg_iovlen  = 1;
+      }
+      int got = recvmmsg(r->fd,msgs,RX_BATCH,MSG_DONTWAIT,0);
+      if (got<=0) { continue; }
+      any = 1;
+      if (got==RX_BATCH) { full = 1; }
       uint64_t bytes = 0;
       for (int i=0; i<got; i++)
       {
@@ -540,8 +585,16 @@ static void * rx_main(void * arg)
       atomic_fetch_add_explicit(&netStats.datagramsIn,(uint64_t) got,memory_order_relaxed);
     }
     int64_t now = now_ns();
-    if (now-lastSweep>=50000000LL) { lastSweep=now; sweep(r); }
-    hand_over(r);
+    const int sweepNow = (now-lastSweep>=50000000LL);
+    if (sweepNow) { lastSweep = now; }
+    for (unsigned int j=0; j<g->count; j++)
+    {
+      struct rx * r = &rxs[g->first+j];
+      if (sweepNow) { sweep(r); }
+      hand_over(r);
+    }
+    if (!any) { poll(pfd,g->count,10); }
+    else if (!full) { struct timespec nap = { 0 , RX_NAP_NS }; nanosleep(&nap,0); }   /* let a batch build up */
   }
   return 0;
 }
@@ -604,9 +657,6 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
     /* Don't fragment : our datagrams are small enough , and it spares the kernel an IP id per datagram */
     int pmtu = IP_PMTUDISC_DO;
     setsockopt(fd,IPPROTO_IP,IP_MTU_DISCOVER,&pmtu,sizeof(pmtu));
-    /* so the receive thread wakes up to sweep and hand over even when nobody is talking */
-    struct timeval tv = { 0 , 10000 };
-    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
 
     struct sockaddr_in a;
     memset(&a,0,sizeof(a));
@@ -632,13 +682,25 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
     r->table = (struct session **) calloc((size_t) 1<<r->tableBits,sizeof(struct session *));
     if (r->table==0) { fprintf(stderr,"starfall: out of memory\n"); return 0; }
     pthread_mutex_init(&r->lock,0);
+  }
+  static struct rxgroup groups[MAX_PORTS];
+  unsigned int threads = rxThreads;
+  if (threads<1) { threads = 1; }
+  if (threads>ports) { threads = ports; }
+  for (unsigned int t=0,first=0; t<threads; t++)
+  {
+    unsigned int n = ports/threads + ((t<ports%threads) ? 1u : 0u);
+    groups[t].first = first;
+    groups[t].count = n;
+    first += n;
     pthread_t th;
-    if (pthread_create(&th,0,rx_main,r)!=0) { fprintf(stderr,"starfall: cannot start a receive thread\n"); return 0; }
+    if (pthread_create(&th,0,rx_main,&groups[t])!=0) { fprintf(stderr,"starfall: cannot start a receive thread\n"); return 0; }
     char name[16];
-    snprintf(name,sizeof(name),"udp-rx-%u",i);
+    snprintf(name,sizeof(name),"udp-rx-%u",t);
     pthread_setname_np(th,name);
     pthread_detach(th);
   }
+  nrxThreads = threads;
   return 1;
 }
 
@@ -720,7 +782,8 @@ struct tx
   struct buf * pool[TX_POOL];
   uint32_t poolCount;
   uint64_t bytes,datagrams,drops;
-  uint64_t sendNs;                      /* time spent inside sendmmsg , for the profile line */
+  uint64_t sendNs;                      /* time spent inside sendmmsg , for the profile line ( wall clock ) ... */
+  uint64_t sendCpuNs;                   /* ... and the CPU this thread used in it ( less any time it was preempted ) */
 };
 
 /* Whether the kernel takes UDP_SEGMENT. It is switched off for good the first time a GSO send is refused. */
@@ -850,14 +913,16 @@ static void flush_port(struct tx * t,unsigned int port)
 {
   uint32_t n = t->qn[port];
   if (n==0) { return; }
-  int64_t t0 = now_ns();
+  int64_t t0 = now_ns() , c0 = thread_cpu_ns();
   send_batch(socks[port],t->q[port],n,t);
   t->sendNs += (uint64_t) (now_ns()-t0);
+  t->sendCpuNs += (uint64_t) (thread_cpu_ns()-c0);
   for (uint32_t i=0; i<n; i++) { if (t->q[port][i].owner) { tx_release(t,t->q[port][i].owner); } }
   t->qn[port] = 0;
 }
 
 uint64_t tx_take_send_ns(struct tx * t) { uint64_t v = t->sendNs; t->sendNs = 0; return v; }
+uint64_t tx_take_send_cpu_ns(struct tx * t) { uint64_t v = t->sendCpuNs; t->sendCpuNs = 0; return v; }
 uint64_t tx_send_ns(const struct tx * t) { return t->sendNs; }
 
 void tx_flush(struct tx * t)
