@@ -1,0 +1,23 @@
+name: Benchmark label
+
+# Adding the `benchmark` label starts "Official benchmark" from main.
+# That workflow can't run on pull_request_target itself: GitHub checks the
+# `benchmark` environment's main-only rule against the PR's own branch.
+# This job needs no environment and no AWS access; it only starts the run.
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  start:
+    if: github.event.label.name == 'benchmark'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh workflow run benchmark.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr="$PR"

@@ -1,0 +1,175 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  MMO challenge official benchmark: lets the repo's "benchmark" GitHub environment start
+  c6in.2xlarge (server) + c6in.8xlarge (load generator) boxes, drive them through SSM,
+  and read the results. Deploy once in us-east-2.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Description: >
+      The repo as it appears in GitHub's OIDC subject, without "repo:". Repos with
+      immutable subjects use owner@ID/name@ID (e.g. arjaythedev@187344207/mmo-server-challenge@1484956860);
+      check with: gh api repos/OWNER/NAME/actions/oidc/customization/sub
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: ARN of an existing token.actions.githubusercontent.com provider (blank = create one)
+
+Conditions:
+  CreateOidc: !Equals [!Ref ExistingOidcProviderArn, ""]
+
+Resources:
+  GitHubOidc:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidc
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire
+            Status: Enabled
+            ExpirationInDays: 180
+
+  BoxGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: mmo-bench boxes talk to each other; nothing comes in from outside
+      VpcId: !Ref VpcId
+  BoxGroupSelf:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref BoxGroup
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref BoxGroup
+
+  Placement:
+    Type: AWS::EC2::PlacementGroup
+    Properties:
+      Strategy: cluster
+
+  # The load generator runs only our code (tide-bot from main): SSM + writing results.
+  LoadgenRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: results
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "${Bucket.Arn}/runs/*"
+  LoadgenProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref LoadgenRole]
+
+  # Assumed by the GitHub workflow, only from the repo's "benchmark" environment.
+  GitHubRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 21600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateOidc, !Ref GitHubOidc, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:benchmark"
+      Policies:
+        - PolicyName: bench
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LaunchOnlyBenchTypes
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    ec2:InstanceType: [c6in.2xlarge, c6in.8xlarge]
+                  "Null":
+                    aws:RequestTag/mmo-bench: "false"
+              - Sid: LaunchResources
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}::image/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${BoxGroup.GroupId}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:placement-group/${Placement}"
+              - Sid: TagOnLaunch
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: RunInstances
+              - Sid: ManageBenchBoxes
+                Effect: Allow
+                Action: [ec2:TerminateInstances, ec2:ModifyInstanceMetadataOptions]
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  "Null":
+                    aws:ResourceTag/mmo-bench: "false"
+              - Sid: Describe
+                Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeInstanceStatus, ssm:DescribeInstanceInformation, ssm:GetCommandInvocation]
+                Resource: "*"
+              - Sid: PassLoadgenRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt LoadgenRole.Arn
+              - Sid: RunDriver
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript"
+              - Sid: RunDriverOnBenchBoxes
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  "Null":
+                    ssm:resourceTag/mmo-bench: "false"
+              - Sid: UbuntuAmi
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}::parameter/aws/service/canonical/*"
+              - Sid: ReadResults
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/runs/*"]
+
+Outputs:
+  RoleArn: { Value: !GetAtt GitHubRole.Arn }
+  BucketName: { Value: !Ref Bucket }
+  SecurityGroup: { Value: !Ref BoxGroup }
+  PlacementGroup: { Value: !Ref Placement }
+  InstanceProfile: { Value: !Ref LoadgenProfile }

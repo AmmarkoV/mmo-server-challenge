@@ -1,0 +1,106 @@
+name: Official benchmark
+
+# A maintainer adds the `benchmark` label to a submission PR (benchmark-label.yml
+# starts this run from main), or runs this by hand.
+# Two fresh AWS boxes run the official ramp and 5-minute hold (docs/CORE.md -> Scoring),
+# the score is posted on the PR, and the boxes are terminated.
+#
+# This file always runs from main, and the PR's code is never checked out here:
+# it only runs on the throwaway server box.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to benchmark (blank = Tidepool on main)"
+        required: false
+
+permissions: {}
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    environment: benchmark
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+      issues: write
+    env:
+      AWS_REGION: us-east-2
+      PR: ${{ inputs.pr }}
+      RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      GH_TOKEN: ${{ github.token }}
+      BENCH_BUCKET: ${{ vars.BENCH_BUCKET }}
+      BENCH_SUBNET: ${{ vars.BENCH_SUBNET }}
+      BENCH_SG: ${{ vars.BENCH_SG }}
+      BENCH_PG: ${{ vars.BENCH_PG }}
+      BENCH_PROFILE: ${{ vars.BENCH_PROFILE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Pick the entry
+        id: pick
+        run: bash ops/bench/pick.sh
+
+      - name: Say it started
+        if: env.PR != ''
+        run: |
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "Official benchmark started for \`${SHA:0:7}\` ([live log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)). It takes 30 to 120 minutes; the score lands here."
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.BENCH_ROLE_ARN }}
+          aws-region: us-east-2
+          role-duration-seconds: 21600
+
+      - name: Run the benchmark
+        env:
+          ENTRY: ${{ steps.pick.outputs.entry }}
+          SHA: ${{ steps.pick.outputs.sha }}
+          BASE_SHA: ${{ github.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          OUT: bench-out
+        run: bash ops/bench/launch.sh
+
+      - name: Terminate the boxes
+        if: always() && steps.pick.outcome == 'success'
+        run: |
+          ids=$(aws ec2 describe-instances --filters "Name=tag:mmo-bench,Values=$RUN" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                --query 'Reservations[].Instances[].InstanceId' --output text)
+          [ -z "$ids" ] || aws ec2 terminate-instances --instance-ids $ids >/dev/null
+          echo "terminated: ${ids:-none}"
+
+      - name: Post the result
+        if: always()
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+          PICK_ERROR: ${{ steps.pick.outputs.error }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ -n "$PICK_ERROR" ]; then
+            printf 'Official benchmark not run: %s.\n' "$PICK_ERROR" > comment.md
+          else
+            mkdir -p bench-out
+            python3 ops/bench/report.py bench-out "$url" > comment.md
+          fi
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PR" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+            gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label benchmark || true
+          fi
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ env.RUN }}
+          path: bench-out
+          retention-days: 90
+          if-no-files-found: ignore

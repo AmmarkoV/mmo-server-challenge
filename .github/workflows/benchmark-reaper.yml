@@ -1,0 +1,30 @@
+name: Benchmark reaper
+
+# Safety net: terminate any benchmark box older than 6.5 hours (a run's hard limit is 6),
+# in case a workflow died before its own cleanup step.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  reap:
+    runs-on: ubuntu-24.04
+    environment: benchmark
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.BENCH_ROLE_ARN }}
+          aws-region: us-east-2
+      - name: Terminate stale boxes
+        run: |
+          cutoff=$(date -u -d '6 hours 30 minutes ago' +%Y-%m-%dT%H:%M:%S)
+          ids=$(aws ec2 describe-instances --filters "Name=tag-key,Values=mmo-bench" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                --query "Reservations[].Instances[?LaunchTime<'$cutoff'].InstanceId" --output text)
+          [ -z "$ids" ] || aws ec2 terminate-instances --instance-ids $ids >/dev/null
+          echo "terminated: ${ids:-none}"
