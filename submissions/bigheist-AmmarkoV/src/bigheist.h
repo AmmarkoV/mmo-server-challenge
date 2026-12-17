@@ -1,6 +1,6 @@
 /*
- * Starfall : an MMO server for the MMO Server Challenge, in C, with AmmarServer on the side. The game it runs
- * is "Out on Parole Online" : the city of Out on Parole ( https://github.com/shaydex-codes/outonparole , by
+ * Big Heist : an MMO server for the MMO Server Challenge, in C, with AmmarServer on the side. The game is set
+ * in the city of Out on Parole ( https://github.com/shaydex-codes/outonparole , by
  * shaydex , fetched at a pinned commit by build.sh ) , shared by everyone.
  *
  * Everything the parts of the server share lives here :
@@ -13,8 +13,8 @@
  * Wire format : docs/PROTOCOL.md and docs/CORE.md of the challenge ( v1 , frozen ). Little-endian everywhere ,
  * which is also what x86-64 and arm64 are , so values are copied with memcpy and never byte-swapped.
  */
-#ifndef STARFALL_H_INCLUDED
-#define STARFALL_H_INCLUDED
+#ifndef BIGHEIST_H_INCLUDED
+#define BIGHEIST_H_INCLUDED
 
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -26,7 +26,7 @@
 #include <netinet/in.h>
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
- #error "Starfall writes its little-endian wire format with memcpy , so it needs a little-endian machine"
+ #error "Big Heist writes its little-endian wire format with memcpy , so it needs a little-endian machine"
 #endif
 
 /* ------------------------------------------------------------------ the core contract ( data/core.json ) */

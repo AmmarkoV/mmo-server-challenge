@@ -6,4 +6,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PORT="${PORT:-7000}"
 export PORTS=16
-exec ./build/starfall
+exec ./build/bigheist

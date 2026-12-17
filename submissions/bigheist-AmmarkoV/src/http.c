@@ -1,5 +1,5 @@
 /*
- * The HTTP side of Out on Parole Online : AmmarServer ( https://github.com/AmmarkoV/AmmarServer ) in API mode.
+ * The HTTP side of Big Heist : AmmarServer ( https://github.com/AmmarkoV/AmmarServer ) in API mode.
  *
  * The game itself is UDP ( net.c ) and WebSocket ( ws.c ). AmmarServer , on HTTP_PORT , serves the game to
  * browsers and the world from the outside :
@@ -23,7 +23,7 @@
  * second ( snapshot_publish ) ; a request copies it out under a mutex that the tick thread holds only for a
  * memcpy , so nobody watching can slow a tick down.
  */
-#include "starfall.h"
+#include "bigheist.h"
 #include "AmmServerlib.h"
 
 #include <stdio.h>
@@ -57,13 +57,13 @@ static void WriteDouble(struct AmmServer_APIResponse * res,double v)
 }
 
 static const char observatory[] =
-"<!DOCTYPE html><html><head><meta charset=utf-8><title>Out on Parole Online : the observatory</title>"
+"<!DOCTYPE html><html><head><meta charset=utf-8><title>Big Heist : the observatory</title>"
 "<meta name=viewport content='width=device-width,initial-scale=1'>"
 "<style>body{margin:0;background:#070b1a;color:#cfd8ff;font:14px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:20px;padding:20px}"
 "canvas{background:#0b1430;border:1px solid #243063;image-rendering:pixelated;width:min(90vw,640px);height:min(90vw,640px)}"
 "h1{font-size:20px;margin:0 0 10px;color:#ffe9a8}table{border-collapse:collapse}td{padding:2px 10px 2px 0}"
 ".k{color:#8792c4}.v{font-variant-numeric:tabular-nums}</style></head><body>"
-"<canvas id=c width=100 height=100></canvas><div><h1>Out on Parole Online : the observatory</h1>"
+"<canvas id=c width=100 height=100></canvas><div><h1>Big Heist : the observatory</h1>"
 "<table id=s></table><h1 style='margin-top:20px'>Biggest takes</h1><table id=b></table>"
 "<p class=k>served by AmmarServer , refreshed every second</p></div><script>"
 "const c=document.getElementById('c'),g=c.getContext('2d'),img=g.createImageData(100,100);"
@@ -207,7 +207,7 @@ static void scan_web(const char * dir,const char * url,int depth)
     if (!S_ISREG(st.st_mode)) { continue; }
     size_t n = strlen(e->d_name);
     if ( (n>3) && (strcmp(e->d_name+n-3,".gz")==0) ) { continue; }     /* found through the file it compresses */
-    if (webCount==WEB_MAX_FILES) { fprintf(stderr,"starfall: more than %d files under web/ , serving the first ones\n",WEB_MAX_FILES); break; }
+    if (webCount==WEB_MAX_FILES) { fprintf(stderr,"bigheist: more than %d files under web/ , serving the first ones\n",WEB_MAX_FILES); break; }
     struct webfile * f = &webFiles[webCount++];
     snprintf(f->url,sizeof(f->url),"%s",u);
     snprintf(f->path,sizeof(f->path),"%s",path);
@@ -285,7 +285,7 @@ static void HandleRequest(struct AmmServer_APIRequest * rqst,struct AmmServer_AP
     /* only a proper upgrade is handed over ; a plain GET lands here */
     AmmServer_APIResponseReset(res,426,"text/plain; charset=utf-8");
     res->extraHeaders = "Upgrade: websocket\r\n";
-    WriteLiteral(res,"This is Out on Parole Online's game socket : connect with a WebSocket ( ws://this-host/ws ).\n");
+    WriteLiteral(res,"This is Big Heist's game socket : connect with a WebSocket ( ws://this-host/ws ).\n");
   }
   else if ( AmmServer_APIRequestMatch(rqst,"/observatory") || AmmServer_APIRequestMatch(rqst,"/") || AmmServer_APIRequestMatch(rqst,"/index.html") )
   {
@@ -328,11 +328,11 @@ int http_start(unsigned int port,const char * webRoot,int webSocket)
    * response buffer is one per server , so it can as well hold the biggest file whole */
   unsigned long size = 128*1024;
   if (webLargest+1024>size) { size = webLargest+1024; }
-  struct AmmServer_Instance * instance = AmmServer_StartAPI("starfall-http","0.0.0.0",port,"/dev/null",(void *) &HandleRequest,(unsigned int) size);
+  struct AmmServer_Instance * instance = AmmServer_StartAPI("bigheist-http","0.0.0.0",port,"/dev/null",(void *) &HandleRequest,(unsigned int) size);
   if (instance==0) { return 0; }
   if ( webSocket && !AmmServer_SetAPIWebSocketHandler(instance,"/ws",&HandleWebSocket,0) )
-  { fprintf(stderr,"starfall: AmmarServer would not take the WebSocket handler , browsers cannot play on port %u\n",port); }
-  if (webCount>0) { fprintf(stderr,"starfall: AmmarServer %s serving the game ( %u files from %s ) on http://0.0.0.0:%u/ , the observatory on /observatory\n",AmmServer_Version(),webCount,webRoot,port); }
-  else            { fprintf(stderr,"starfall: AmmarServer %s serving the observatory on http://0.0.0.0:%u/ ( no client files at %s )\n",AmmServer_Version(),port,webRoot ? webRoot : "-"); }
+  { fprintf(stderr,"bigheist: AmmarServer would not take the WebSocket handler , browsers cannot play on port %u\n",port); }
+  if (webCount>0) { fprintf(stderr,"bigheist: AmmarServer %s serving the game ( %u files from %s ) on http://0.0.0.0:%u/ , the observatory on /observatory\n",AmmServer_Version(),webCount,webRoot,port); }
+  else            { fprintf(stderr,"bigheist: AmmarServer %s serving the observatory on http://0.0.0.0:%u/ ( no client files at %s )\n",AmmServer_Version(),port,webRoot ? webRoot : "-"); }
   return 1;
 }

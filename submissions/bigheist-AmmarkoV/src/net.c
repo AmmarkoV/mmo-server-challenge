@@ -14,7 +14,7 @@
  * Nothing here takes a lock on the way from a client's datagram to its answer except the inbox : the two
  * sides of a session tell each other what they need through three atomics ( see struct session ).
  */
-#include "starfall.h"
+#include "bigheist.h"
 
 #include <stdio.h>
 #include <errno.h>
@@ -62,7 +62,7 @@ void buf_grow(struct buf * b,uint32_t need)
   uint32_t cap = (b->cap<256) ? 256 : b->cap;
   while (cap<need) { cap*=2; }
   uint8_t * p = (uint8_t *) realloc(b->p,cap);
-  if (p==0) { fprintf(stderr,"starfall: out of memory growing a buffer to %u bytes\n",cap); abort(); }
+  if (p==0) { fprintf(stderr,"bigheist: out of memory growing a buffer to %u bytes\n",cap); abort(); }
   b->p = p;
   b->cap = cap;
 }
@@ -129,7 +129,7 @@ static struct event * push_event(struct rx * r,uint8_t type,struct session * s)
   {
     r->localCap = (r->localCap==0) ? 1024 : r->localCap*2;
     r->local = (struct event *) realloc(r->local,sizeof(struct event)*r->localCap);
-    if (r->local==0) { fprintf(stderr,"starfall: out of memory for events\n"); abort(); }
+    if (r->local==0) { fprintf(stderr,"bigheist: out of memory for events\n"); abort(); }
   }
   struct event * e = &r->local[r->localCount++];
   e->type = type;
@@ -457,7 +457,7 @@ static void on_connect(struct rx * r,const uint8_t * d,uint32_t n,const struct s
   {
     r->listCap = (r->listCap==0) ? 1024 : r->listCap*2;
     r->list = (struct session **) realloc(r->list,sizeof(struct session *)*r->listCap);
-    if (r->list==0) { fprintf(stderr,"starfall: out of memory for sessions\n"); abort(); }
+    if (r->list==0) { fprintf(stderr,"bigheist: out of memory for sessions\n"); abort(); }
   }
   s->listIndex = r->listCount;
   r->list[r->listCount++] = s;
@@ -519,7 +519,7 @@ static void hand_over(struct rx * r)
     uint32_t cap = (r->inboxCap==0) ? 1024 : r->inboxCap;
     while (cap<r->inboxCount+r->localCount) { cap*=2; }
     struct event * in = (struct event *) realloc(r->inbox,sizeof(struct event)*cap);
-    if (in==0) { pthread_mutex_unlock(&r->lock); fprintf(stderr,"starfall: out of memory for the inbox\n"); abort(); }
+    if (in==0) { pthread_mutex_unlock(&r->lock); fprintf(stderr,"bigheist: out of memory for the inbox\n"); abort(); }
     r->inbox = in;
     r->inboxCap = cap;
   }
@@ -549,7 +549,7 @@ static void * rx_main(void * arg)
   struct sockaddr_in from[RX_BATCH];
   struct pollfd pfd[MAX_PORTS];
   uint8_t * bufs = (uint8_t *) malloc(RX_BATCH*RX_BUF);
-  if (bufs==0) { fprintf(stderr,"starfall: out of memory for receive buffers\n"); abort(); }
+  if (bufs==0) { fprintf(stderr,"bigheist: out of memory for receive buffers\n"); abort(); }
   for (unsigned int j=0; j<g->count; j++) { pfd[j].fd = rxs[g->first+j].fd; pfd[j].events = POLLIN; }
   int64_t lastSweep = now_ns();
 
@@ -613,7 +613,7 @@ void net_drain(struct event ** out,uint32_t * count,uint32_t * cap)
         uint32_t c = (*cap==0) ? 4096 : *cap;
         while (c<*count+r->inboxCount) { c*=2; }
         struct event * e = (struct event *) realloc(*out,sizeof(struct event)*c);
-        if (e==0) { pthread_mutex_unlock(&r->lock); fprintf(stderr,"starfall: out of memory draining events\n"); abort(); }
+        if (e==0) { pthread_mutex_unlock(&r->lock); fprintf(stderr,"bigheist: out of memory draining events\n"); abort(); }
         *out = e;
         *cap = c;
       }
@@ -635,7 +635,7 @@ void net_free_session(struct session * s)
 
 int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
 {
-  if ( (ports==0) || (ports>MAX_PORTS) ) { fprintf(stderr,"starfall: %u ports is not a sensible number\n",ports); return 0; }
+  if ( (ports==0) || (ports>MAX_PORTS) ) { fprintf(stderr,"bigheist: %u ports is not a sensible number\n",ports); return 0; }
   netStart = now_ns();
 
   /* a fresh secret per run for the cookies */
@@ -650,7 +650,7 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
   for (unsigned int i=0; i<ports; i++)
   {
     int fd = socket(AF_INET,SOCK_DGRAM,0);
-    if (fd<0) { perror("starfall: socket"); return 0; }
+    if (fd<0) { perror("bigheist: socket"); return 0; }
     int big = 32<<20;
     setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&big,sizeof(big));
     setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&big,sizeof(big));
@@ -662,10 +662,10 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
     memset(&a,0,sizeof(a));
     a.sin_family = AF_INET;
     a.sin_port   = htons((uint16_t) (port+i));
-    if (inet_pton(AF_INET,bindAddr,&a.sin_addr)!=1) { fprintf(stderr,"starfall: bad bind address %s\n",bindAddr); return 0; }
+    if (inet_pton(AF_INET,bindAddr,&a.sin_addr)!=1) { fprintf(stderr,"bigheist: bad bind address %s\n",bindAddr); return 0; }
     if (bind(fd,(struct sockaddr *) &a,sizeof(a))!=0)
     {
-      fprintf(stderr,"starfall: cannot bind udp %s:%u : %s\n",bindAddr,port+i,strerror(errno));
+      fprintf(stderr,"bigheist: cannot bind udp %s:%u : %s\n",bindAddr,port+i,strerror(errno));
       return 0;
     }
     socks[i] = fd;
@@ -680,7 +680,7 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
     r->fd = socks[i];
     r->tableBits = 16;
     r->table = (struct session **) calloc((size_t) 1<<r->tableBits,sizeof(struct session *));
-    if (r->table==0) { fprintf(stderr,"starfall: out of memory\n"); return 0; }
+    if (r->table==0) { fprintf(stderr,"bigheist: out of memory\n"); return 0; }
     pthread_mutex_init(&r->lock,0);
   }
   static struct rxgroup groups[MAX_PORTS];
@@ -694,7 +694,7 @@ int net_start(const char * bindAddr,unsigned int port,unsigned int ports)
     groups[t].count = n;
     first += n;
     pthread_t th;
-    if (pthread_create(&th,0,rx_main,&groups[t])!=0) { fprintf(stderr,"starfall: cannot start a receive thread\n"); return 0; }
+    if (pthread_create(&th,0,rx_main,&groups[t])!=0) { fprintf(stderr,"bigheist: cannot start a receive thread\n"); return 0; }
     char name[16];
     snprintf(name,sizeof(name),"udp-rx-%u",t);
     pthread_setname_np(th,name);
@@ -792,7 +792,7 @@ static _Atomic int gsoOK = 1;
 struct tx * tx_new(void)
 {
   struct tx * t = (struct tx *) calloc(1,sizeof(struct tx));
-  if (t==0) { fprintf(stderr,"starfall: out of memory\n"); abort(); }
+  if (t==0) { fprintf(stderr,"bigheist: out of memory\n"); abort(); }
   return t;
 }
 
@@ -803,7 +803,7 @@ static struct buf * tx_buf(struct tx * t)
   else
   {
     b = (struct buf *) calloc(1,sizeof(struct buf));
-    if (b==0) { fprintf(stderr,"starfall: out of memory\n"); abort(); }
+    if (b==0) { fprintf(stderr,"bigheist: out of memory\n"); abort(); }
   }
   b->len = 0;
   return b;
@@ -892,7 +892,7 @@ static void send_batch(int fd,struct txout * q,uint32_t n,struct tx * t)
         /* a kernel ( or a device ) that will not do UDP GSO : send these , and everything after , one by one */
         if (q[done].segs>1)
         {
-          if (atomic_exchange(&gsoOK,0)) { fprintf(stderr,"starfall: UDP GSO refused ( %s ) , sending datagrams one by one\n",strerror(errno)); }
+          if (atomic_exchange(&gsoOK,0)) { fprintf(stderr,"bigheist: UDP GSO refused ( %s ) , sending datagrams one by one\n",strerror(errno)); }
           send_plain(fd,q+done,n-done,t);
           return;
         }
@@ -1057,7 +1057,7 @@ static void rel_push(struct session * s,const uint8_t * body,uint32_t len)
   {
     uint32_t cap = (s->relCap==0) ? 8 : s->relCap*2;
     struct relmsg * r = (struct relmsg *) malloc(sizeof(struct relmsg)*cap);
-    if (r==0) { fprintf(stderr,"starfall: out of memory for reliable messages\n"); abort(); }
+    if (r==0) { fprintf(stderr,"bigheist: out of memory for reliable messages\n"); abort(); }
     for (uint32_t i=0; i<s->relCount; i++) { r[i] = s->rel[(s->relHead+i) % s->relCap]; }
     free(s->rel);
     s->rel = r;
@@ -1065,7 +1065,7 @@ static void rel_push(struct session * s,const uint8_t * body,uint32_t len)
     s->relHead = 0;
   }
   uint8_t * copy = (uint8_t *) malloc(len);
-  if (copy==0) { fprintf(stderr,"starfall: out of memory for a reliable message\n"); abort(); }
+  if (copy==0) { fprintf(stderr,"bigheist: out of memory for a reliable message\n"); abort(); }
   memcpy(copy,body,len);
   struct relmsg * m = &s->rel[(s->relHead+s->relCount) % s->relCap];
   m->seq = s->nextSeq++;

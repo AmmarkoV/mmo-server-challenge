@@ -1,12 +1,10 @@
-# Out on Parole Online
+# Big Heist
 
 **Day three. You're out, you're broke, and the whole city is out here with you.** The city is the one from
 [Out on Parole](https://github.com/shaydex-codes/outonparole) by shaydex, a small single-player open-world crime
 game in C, now shared by everyone at once. Hustle the streets for loose change, wallets and phones, and if you're very
 lucky a briefcase or a bag of cash. Every hustle draws heat. Save up for wheels at Dale's lot. And every minute,
 when the word goes round about **the job** somewhere in the city, get there.
-
-(The server is still called `starfall`: it began as an open meadow and became this city.)
 
 | | |
 |---|---|
@@ -373,7 +371,7 @@ still work).
   units a tick, so they were within 80 then and the survey let them in. Only those players (a grid flag) are
   looked up, and let in at once if they aren't. Chat, horns, shots and health from anyone in view still arrive
   every tick: the few players doing one of those this tick are on a list that every viewer checks.
-  `STARFALL_CHECKVIS=1` makes the server check that rule on every near-ring tick and log the misses; in the
+  `BIGHEIST_CHECKVIS=1` makes the server check that rule on every near-ring tick and log the misses; in the
   conformance check and a 6,000-player hold there were none. Every other entry we read
   does the same; it cut the visibility work to a third.
 - **Incremental visibility.** Each worker keeps a stamp per slot (`generation << 32 | id`). The visible list
@@ -454,8 +452,8 @@ Unpinned on the whole box afterwards:
 | Run | Result |
 |---|---|
 | `--mode ramp --start 4000 --step 2000` | 4,000 / 6,000 / **8,000 pass** (8,000 failed before, p95 52 ms); 10,000 **VOID**, the load generator overloaded, with the server at tick jitter p95 27 ms, p99 36 ms and 100% visibility (tick 27 to 34 ms of the 50, 290 to 550 MB/s, 29 to 55 KB/player/s) |
-| `--mode hold --count 6000 --secs 90 --warmup instant`, `STARFALL_CHECKVIS=1` | **PASS**: tick jitter p99 30 ms (41 before), 100% of 4.9 M visibility checks, 0 view misses |
-| `--mode check`, `STARFALL_CHECKVIS=1` | **CONFORMANT**, every core check passed, 0 view misses |
+| `--mode hold --count 6000 --secs 90 --warmup instant`, `BIGHEIST_CHECKVIS=1` | **PASS**: tick jitter p99 30 ms (41 before), 100% of 4.9 M visibility checks, 0 view misses |
+| `--mode check`, `BIGHEIST_CHECKVIS=1` | **CONFORMANT**, every core check passed, 0 view misses |
 
 At 10,000 the packing (cutting each client's buffer into datagrams, with the reliable lane) is as big as the
 visibility work, about 60 to 75 ms per tick: that is the next thing to look at.
@@ -464,7 +462,7 @@ visibility work, about 60 to 75 ms per tick: that is the next thing to look at.
 
 | | |
 |---|---|
-| `src/starfall.h` | the shared constants, the wire writers, sessions, events |
+| `src/bigheist.h` | the shared constants, the wire writers, sessions, events |
 | `src/terrain.c` | the terrain map: loading `terrain.txt`, and the hotspot's redraw and snap rules |
 | `src/citygen.c` | Out on Parole's `world.c` → `terrain.txt` and `web/city.json`, with the core's map checks (run by `build.sh`) |
 | `terrain.txt` | the core terrain map (the bots load it too) |
@@ -485,12 +483,12 @@ visibility work, about 60 to 75 ms per tick: that is the next thing to look at.
 
 ```bash
 sudo ./install.sh                          # build-essential cmake git ca-certificates curl
-./build.sh                                 # fetches AmmarServer and Out on Parole at pinned commits, builds build/starfall
+./build.sh                                 # fetches AmmarServer and Out on Parole at pinned commits, builds build/bigheist
 HOTSPOT_SEED=42 PORT=7000 ./run.sh         # UDP 7000-7015 , the game and ws://…/ws on http://localhost:8000/
 ```
 
 `run.sh` also honours `WORKERS` (fan-out threads, default the number of CPUs), `ROADS` (the road map, default `roads.txt`), `RX_THREADS` (receive
-threads, default 2, the 16 ports shared out between them), `STARFALL_CHECKVIS` (`1` checks the near-ring rule on
+threads, default 2, the 16 ports shared out between them), `BIGHEIST_CHECKVIS` (`1` checks the near-ring rule on
 every tick and logs `view misses`; for testing, it costs a stamp of every view), `HTTP_PORT` (`0` turns AmmarServer
 and with it the WebSocket endpoint off), `WEB_ROOT` (the folder AmmarServer serves, default `web`)
 `START_CASH` (cash every new player starts with, default 0, for trying the cars; the core balance always starts

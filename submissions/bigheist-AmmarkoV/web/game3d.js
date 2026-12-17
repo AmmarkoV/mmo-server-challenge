@@ -1,4 +1,4 @@
-// Out on Parole Online , the 3D client ( three.js , vendored by build.sh ).
+// Big Heist , the 3D client ( three.js , vendored by build.sh ).
 //
 // The same game and the same wire as the 2D client ( 2d.html ) : docs/CORE.md plus this game's extensions , over
 // a WebSocket carrying the plain frame stream. The city is built from web/city.json ( src/citygen.c turns Out on

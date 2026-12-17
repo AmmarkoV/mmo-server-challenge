@@ -15,16 +15,16 @@
  * builds src/simd_selftest.c with the same flags and runs it , and if a SIMD path disagrees with the scalar
  * reference by a single bit it drops to the next narrower one.
  */
-#ifndef STARFALL_SIMD_H_INCLUDED
-#define STARFALL_SIMD_H_INCLUDED
+#ifndef BIGHEIST_SIMD_H_INCLUDED
+#define BIGHEIST_SIMD_H_INCLUDED
 
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__AVX512F__) && !defined(STARFALL_NO_SIMD)
+#if defined(__AVX512F__) && !defined(BIGHEIST_NO_SIMD)
  #define SIMD_AVX512 1
  #define SIMD_PATH "AVX-512"
-#elif defined(__AVX2__) && !defined(STARFALL_NO_SIMD)
+#elif defined(__AVX2__) && !defined(BIGHEIST_NO_SIMD)
  #define SIMD_AVX2 1
  #define SIMD_PATH "AVX2"
 #else

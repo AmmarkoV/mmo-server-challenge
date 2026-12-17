@@ -1,5 +1,5 @@
 /*
- * Starfall's entry point. Configured by environment variables only ( the challenge's run.sh contract ) :
+ * Big Heist's entry point. Configured by environment variables only ( the challenge's run.sh contract ) :
  *
  *   HOTSPOT_SEED   u64 seed of the job's path ( the core hotspot ) , default 1
  *   TERRAIN        the terrain map , default terrain.txt ( generated from Out on Parole by build.sh ) ;
@@ -17,7 +17,7 @@
  *   VAN_FIRST      seconds from the start to the first armoured van , default 100 ( 1 .. 3600 )
  *   VAN_LOAD       seconds an armoured van is loading , announced , before it pulls out , default 30 ( 0 .. 600 )
  */
-#include "starfall.h"
+#include "bigheist.h"
 
 #include <stdio.h>
 #include <signal.h>
@@ -29,7 +29,7 @@ static unsigned long long env_u64(const char * name,unsigned long long def)
   if ( (v==0) || (v[0]==0) ) { return def; }
   char * end = 0;
   unsigned long long r = strtoull(v,&end,10);
-  if ( (end==v) || (*end!=0) ) { fprintf(stderr,"starfall: %s=%s is not a number , using %llu\n",name,v,def); return def; }
+  if ( (end==v) || (*end!=0) ) { fprintf(stderr,"bigheist: %s=%s is not a number , using %llu\n",name,v,def); return def; }
   return r;
 }
 
@@ -63,34 +63,34 @@ int main(void)
    * start rather than run a different world. */
   const char * terrain = getenv("TERRAIN");
   if ( (terrain==0) || (terrain[0]==0) ) { terrain = "terrain.txt"; }
-  if (strcmp(terrain,"open")==0) { terrain_open(); fprintf(stderr,"starfall: the open map ( no terrain )\n"); }
+  if (strcmp(terrain,"open")==0) { terrain_open(); fprintf(stderr,"bigheist: the open map ( no terrain )\n"); }
   else
   {
     int t = terrain_load(terrain);
-    if (t==0) { fprintf(stderr,"starfall: no terrain map at %s ( build.sh writes it ; TERRAIN=open runs without one )\n",terrain); return 1; }
+    if (t==0) { fprintf(stderr,"bigheist: no terrain map at %s ( build.sh writes it ; TERRAIN=open runs without one )\n",terrain); return 1; }
     if (t<0) { return 1; }
     /* the streets ( roads.txt , beside the terrain map ) : where the police , the armoured van and the races drive */
     const char * roads = getenv("ROADS");
     if ( (roads==0) || (roads[0]==0) ) { roads = "roads.txt"; }
-    if (terrain_load_roads(roads)<=0) { fprintf(stderr,"starfall: no road map at %s , the police and the van take every cell a car may use\n",roads); }
+    if (terrain_load_roads(roads)<=0) { fprintf(stderr,"bigheist: no road map at %s , the police and the van take every cell a car may use\n",roads); }
     long open = 0 , road = 0;
     for (int i=0; i<GRID*GRID; i++) { open += (terrainCells[i]!=0); road += roadCells[i]; }
-    fprintf(stderr,"starfall: terrain %s , %.1f%% open , %.1f%% asphalt , free layers %X , hotspot layers %X\n",
+    fprintf(stderr,"bigheist: terrain %s , %.1f%% open , %.1f%% asphalt , free layers %X , hotspot layers %X\n",
             terrain,100.0*open/(GRID*GRID),100.0*road/(GRID*GRID),terrainFree,terrainHot);
   }
 
   rxThreads = (unsigned int) env_u64("RX_THREADS",2);
   if (!net_start(bind,port,ports)) { return 1; }
-  fprintf(stderr,"starfall: udp %s:%u-%u , %u receive threads\n",bind,port,port+ports-1,nrxThreads);
+  fprintf(stderr,"bigheist: udp %s:%u-%u , %u receive threads\n",bind,port,port+ports-1,nrxThreads);
 
   /* Browsers : AmmarServer serves the page and upgrades GET /ws for ws.c , on the one port. It is a nice-to-have ,
    * the game runs ( over UDP , and through the challenge's bridge ) whether or not that port can be bound. */
   if (httpPort!=0)
   {
     int webSocket = ws_start();
-    if (!webSocket) { fprintf(stderr,"starfall: the WebSocket endpoint could not start , browsers cannot play directly\n"); }
-    if (!http_start(httpPort,webRoot,webSocket)) { fprintf(stderr,"starfall: AmmarServer could not start on port %u , carrying on without it\n",httpPort); }
-    else if (webSocket) { fprintf(stderr,"starfall: websocket ws://%s:%u/ws\n",bind,httpPort); }
+    if (!webSocket) { fprintf(stderr,"bigheist: the WebSocket endpoint could not start , browsers cannot play directly\n"); }
+    if (!http_start(httpPort,webRoot,webSocket)) { fprintf(stderr,"bigheist: AmmarServer could not start on port %u , carrying on without it\n",httpPort); }
+    else if (webSocket) { fprintf(stderr,"bigheist: websocket ws://%s:%u/ws\n",bind,httpPort); }
   }
 
   return game_run(seed,workers);

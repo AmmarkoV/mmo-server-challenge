@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs as a normal user from inside this folder. Fetches the pinned AmmarServer and Out on Parole commits ,
 # turns Out on Parole's city into the terrain map , fetches three.js for the browser client , builds AmmarServer's
-# library , and links ./build/starfall.
+# library , and links ./build/bigheist.
 set -euo pipefail
 cd "$(dirname "$0")"
 HERE="$(pwd)"
@@ -35,7 +35,7 @@ else
   git -C "$AMMARSERVER" -c advice.detachedHead=false checkout -q FETCH_HEAD
 fi
 if ! grep -q 'AmmServer_SetAPIWebSocketHandler' "$AMMARSERVER/src/AmmServerlib/AmmServerlib.h"; then
-  echo "AmmarServer at $AMMARSERVER has no AmmServer_SetAPIWebSocketHandler : starfall needs a version with the WebSocket hand-over" >&2
+  echo "AmmarServer at $AMMARSERVER has no AmmServer_SetAPIWebSocketHandler : bigheist needs a version with the WebSocket hand-over" >&2
   exit 1
 fi
 
@@ -136,7 +136,7 @@ done
 # the flags they will be built with ; the first instruction set that passes is the one the server gets.
 SIMD_FLAGS=""
 SIMD_OK=0
-for try in "" "-mno-avx512f" "-mno-avx512f -mno-avx2" "-DSTARFALL_NO_SIMD"; do
+for try in "" "-mno-avx512f" "-mno-avx512f -mno-avx2" "-DBIGHEIST_NO_SIMD"; do
   if cc -std=gnu11 -O3 -march=native -mtune=native -ffp-contract=off $try -o "$BUILD/simd_selftest" src/simd_selftest.c -lm \
      && "$BUILD/simd_selftest"; then
     SIMD_FLAGS="$try"
@@ -149,12 +149,12 @@ done
 
 # -ffp-contract=off , at compile and at link ( where LTO compiles again ) : the bots recompute every step in
 # f32 , and a fused multiply-add rounds x + 5*dx differently from how they do.
-echo "== starfall"
+echo "== bigheist"
 cc -std=gnu11 $OPT_FLAGS $SIMD_FLAGS -ffp-contract=off -Wall -Wextra -Wno-unused-parameter \
    -I"$AMMARSERVER/src/AmmServerlib" \
-   -o "$BUILD/starfall" \
+   -o "$BUILD/bigheist" \
    src/main.c src/net.c src/ws.c src/game.c src/terrain.c src/http.c \
    "${AMMARSERVER_LIBS[@]}" \
    -lpthread -lrt -lm
 
-echo "== built $BUILD/starfall"
+echo "== built $BUILD/bigheist"

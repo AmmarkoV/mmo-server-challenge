@@ -1,5 +1,5 @@
 /*
- * The world of Out on Parole Online , and the tick loop that runs it.
+ * The world of Big Heist , and the tick loop that runs it.
  *
  * The city is Out on Parole's ( terrain.c , src/citygen.c ). You are out on parole and broke : hustle the
  * streets ( the core USE ) for loose change , wallets , phones , watches , briefcases and , once in a long while ,
@@ -24,7 +24,7 @@
  * Built with -ffp-contract=off : the bots recompute every step in f32 , and a fused multiply-add would round
  * differently from the x + 5*dx they compute.
  */
-#include "starfall.h"
+#include "bigheist.h"
 #include "simd.h"
 
 #include <math.h>
@@ -279,7 +279,7 @@ static void vis_push(struct view * v,uint64_t e)
   {
     v->visNewCap = (v->visNewCap==0) ? 64 : v->visNewCap*2;
     v->visNew = (uint64_t *) realloc(v->visNew,sizeof(uint64_t)*v->visNewCap);
-    if (v->visNew==0) { fprintf(stderr,"starfall: out of memory for a view\n"); abort(); }
+    if (v->visNew==0) { fprintf(stderr,"bigheist: out of memory for a view\n"); abort(); }
   }
   v->visNew[v->visNewCount++] = e;
 }
@@ -322,7 +322,7 @@ static void pending_add(struct session * s)
   {
     pendingCap = (pendingCap==0) ? 256 : pendingCap*2;
     pending = (struct session **) realloc(pending,sizeof(struct session *)*pendingCap);
-    if (pending==0) { fprintf(stderr,"starfall: out of memory\n"); abort(); }
+    if (pending==0) { fprintf(stderr,"bigheist: out of memory\n"); abort(); }
   }
   pending[pendingCount++] = s;
 }
@@ -1054,7 +1054,7 @@ static void shops_init(void)
     buf_u8(&shopsFrame,(uint8_t) ((shopY1[i]-shopY0[i])<(shopX1[i]-shopX0[i])));
   }
   frame_end(&shopsFrame,at);
-  fprintf(stderr,"starfall: %u body shops\n",nShops);
+  fprintf(stderr,"bigheist: %u body shops\n",nShops);
 }
 
 static void put_shop(uint32_t slot,uint8_t result,uint32_t cost)
@@ -2081,7 +2081,7 @@ static void lockups_init(void)
   buf_u8(&lockupsFrame,(uint8_t) nLockups);
   for (uint32_t i=0; i<nLockups; i++) { buf_f32(&lockupsFrame,lockX[i]); buf_f32(&lockupsFrame,lockY[i]); }
   frame_end(&lockupsFrame,at);
-  fprintf(stderr,"starfall: %u lockups\n",nLockups);
+  fprintf(stderr,"bigheist: %u lockups\n",nLockups);
 }
 
 static void on_stash(uint32_t slot,const struct event * e)
@@ -2578,12 +2578,12 @@ static void vis_append(struct view * v,uint64_t e)
   {
     v->visCap = (v->visCap==0) ? 64 : v->visCap*2;
     v->vis = (uint64_t *) realloc(v->vis,sizeof(uint64_t)*v->visCap);
-    if (v->vis==0) { fprintf(stderr,"starfall: out of memory for a view\n"); abort(); }
+    if (v->vis==0) { fprintf(stderr,"bigheist: out of memory for a view\n"); abort(); }
   }
   v->vis[v->visCount++] = e;
 }
 
-/* STARFALL_CHECKVIS=1 : on the near-ring ticks , also check the rule that lets them skip the view list ( below )
+/* BIGHEIST_CHECKVIS=1 : on the near-ring ticks , also check the rule that lets them skip the view list ( below )
  * and count every player it would have missed. For testing ; it costs a stamp of the whole view per viewer. */
 static int checkVis = -1;
 static _Atomic uint64_t visMisses = 0;
@@ -3038,9 +3038,9 @@ int game_run(uint64_t seed,unsigned int workers)
 
   if (workers<1) { workers=1; }
   nWorkers = workers;
-  checkVis = (getenv("STARFALL_CHECKVIS")!=0) && (atoi(getenv("STARFALL_CHECKVIS"))!=0);
+  checkVis = (getenv("BIGHEIST_CHECKVIS")!=0) && (atoi(getenv("BIGHEIST_CHECKVIS"))!=0);
   wctxs = (struct wctx *) calloc(nWorkers,sizeof(struct wctx));
-  if (wctxs==0) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
+  if (wctxs==0) { fprintf(stderr,"bigheist: out of memory\n"); return 1; }
   for (unsigned int i=0; i<nWorkers; i++)
   {
     struct wctx * w = &wctxs[i];
@@ -3055,11 +3055,11 @@ int game_run(uint64_t seed,unsigned int workers)
     w->candK    = (uint32_t *) malloc(sizeof(uint32_t)*(MAX_SLOTS+SIMD_SLACK));
     w->candD2   = (float *) malloc(sizeof(float)*(MAX_SLOTS+SIMD_SLACK));
     w->tx       = tx_new();
-    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->leaves) || (!w->chatFrom) || (!w->hornFrom) || (!w->shotFrom) || (!w->healthOf) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"starfall: out of memory\n"); return 1; }
+    if ( (!w->stamp) || (!w->sends) || (!w->enters) || (!w->leaves) || (!w->chatFrom) || (!w->hornFrom) || (!w->shotFrom) || (!w->healthOf) || (!w->candK) || (!w->candD2) ) { fprintf(stderr,"bigheist: out of memory\n"); return 1; }
     if (i>0)
     {
       pthread_t th;
-      if (pthread_create(&th,0,worker_main,w)!=0) { fprintf(stderr,"starfall: cannot start fan-out worker %u\n",i); return 1; }
+      if (pthread_create(&th,0,worker_main,w)!=0) { fprintf(stderr,"bigheist: cannot start fan-out worker %u\n",i); return 1; }
       char name[16];
       snprintf(name,sizeof(name),"fanout-%u",i % 1000u);
       pthread_setname_np(th,name);
@@ -3069,7 +3069,7 @@ int game_run(uint64_t seed,unsigned int workers)
   update_board();
   bcast.len = 0;
 
-  fprintf(stderr,"starfall: the city is up , hotspot seed %llu , the job at %.1f,%.1f , %u fan-out threads , %s batch kernels\n",
+  fprintf(stderr,"bigheist: the city is up , hotspot seed %llu , the job at %.1f,%.1f , %u fan-out threads , %s batch kernels\n",
           (unsigned long long) seed,hsX,hsY,nWorkers,SIMD_PATH);
 
   struct timespec next;

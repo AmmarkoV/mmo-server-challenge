@@ -19,7 +19,7 @@
  * worker can be writing to it. Closing here only shuts the socket down , so its descriptor cannot be reused
  * under a worker that is still mid-write.
  */
-#include "starfall.h"
+#include "bigheist.h"
 
 #include <stdio.h>
 #include <errno.h>
@@ -456,16 +456,16 @@ static void * ws_main(void * arg)
 int ws_start(void)
 {
   wsRx = net_rx_extra();
-  if (wsRx==0) { fprintf(stderr,"starfall: no inbox left for the WebSocket endpoint\n"); return 0; }
+  if (wsRx==0) { fprintf(stderr,"bigheist: no inbox left for the WebSocket endpoint\n"); return 0; }
   epfd = epoll_create1(EPOLL_CLOEXEC);
-  if (epfd<0) { perror("starfall: epoll"); return 0; }
+  if (epfd<0) { perror("bigheist: epoll"); return 0; }
   wakeFd = eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
-  if (wakeFd<0) { perror("starfall: eventfd"); return 0; }
+  if (wakeFd<0) { perror("bigheist: eventfd"); return 0; }
   struct epoll_event ev = { .events = EPOLLIN , .data.ptr = 0 };
-  if (epoll_ctl(epfd,EPOLL_CTL_ADD,wakeFd,&ev)!=0) { perror("starfall: epoll_ctl"); return 0; }
+  if (epoll_ctl(epfd,EPOLL_CTL_ADD,wakeFd,&ev)!=0) { perror("bigheist: epoll_ctl"); return 0; }
 
   pthread_t th;
-  if (pthread_create(&th,0,ws_main,0)!=0) { fprintf(stderr,"starfall: cannot start the WebSocket thread\n"); return 0; }
+  if (pthread_create(&th,0,ws_main,0)!=0) { fprintf(stderr,"bigheist: cannot start the WebSocket thread\n"); return 0; }
   pthread_setname_np(th,"ws");
   pthread_detach(th);
   return 1;

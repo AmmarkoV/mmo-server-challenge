@@ -11,7 +11,7 @@
  * drawn again , and after 1,000 misses the hotspot goes to the centre of the nearest cell that allows one
  * ( the reference is HotspotPath in crates/common/src/core.rs and snap_hotspot in map.rs ).
  */
-#include "starfall.h"
+#include "bigheist.h"
 
 #include <stdio.h>
 #include <math.h>
@@ -55,7 +55,7 @@ int terrain_load_roads(const char * path)
     row++;
   }
   fclose(f);
-  if ( bad || (row!=GRID) ) { fprintf(stderr,"starfall: %s is not 400 rows of 400 '0' / '1' that the terrain map lets a car on\n",path); return -1; }
+  if ( bad || (row!=GRID) ) { fprintf(stderr,"bigheist: %s is not 400 rows of 400 '0' / '1' that the terrain map lets a car on\n",path); return -1; }
   memcpy(roadCells,rows,sizeof(rows));
   return 1;
 }
@@ -87,25 +87,25 @@ int terrain_load(const char * path)
         const char * v = line + (isFree ? 5 : 8);
         while (*v==' ') { v++; }
         int m = hexval(v[0]);
-        if ( (m<=0) || ((v[1]!=0)&&(v[1]!=' ')) ) { fprintf(stderr,"starfall: %s : bad header line \"%s\"\n",path,line); ok = 0; break; }
+        if ( (m<=0) || ((v[1]!=0)&&(v[1]!=' ')) ) { fprintf(stderr,"bigheist: %s : bad header line \"%s\"\n",path,line); ok = 0; break; }
         if (isFree) { freeMask = (uint8_t) m; } else { hotMask = (uint8_t) m; hotSet = 1; }
         continue;
       }
       headerDone = 1;
     }
     if (n==0) { continue; }                       /* trailing empty lines */
-    if ( (row>=GRID) || (n!=GRID) ) { fprintf(stderr,"starfall: %s : line %d is %zu characters , not %d ( or there are too many lines )\n",path,row+1,n,GRID); ok = 0; break; }
+    if ( (row>=GRID) || (n!=GRID) ) { fprintf(stderr,"bigheist: %s : line %d is %zu characters , not %d ( or there are too many lines )\n",path,row+1,n,GRID); ok = 0; break; }
     for (int c=0; c<GRID; c++)
     {
       int v = hexval(line[c]);
-      if (v<0) { fprintf(stderr,"starfall: %s : '%c' is not a hex digit ( line %d )\n",path,line[c],row+1); ok = 0; break; }
+      if (v<0) { fprintf(stderr,"bigheist: %s : '%c' is not a hex digit ( line %d )\n",path,line[c],row+1); ok = 0; break; }
       terrainCells[row*GRID+c] = (uint8_t) v;
     }
     if (!ok) { break; }
     row++;
   }
   fclose(f);
-  if ( ok && (row!=GRID) ) { fprintf(stderr,"starfall: %s has %d rows , not %d\n",path,row,GRID); ok = 0; }
+  if ( ok && (row!=GRID) ) { fprintf(stderr,"bigheist: %s has %d rows , not %d\n",path,row,GRID); ok = 0; }
   if (!ok) { return -1; }
   memset(terrainCells+GRID*GRID,0,TERRAIN_PAD);
   terrainFree = freeMask;
